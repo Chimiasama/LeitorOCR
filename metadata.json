@@ -1,0 +1,6 @@
+{
+  "name": "FolioOCR Studio",
+  "description": "Motor de OCR de alta precisão para PDFs digitalizados grandes sem limite de tamanho, com preservação de ilustrações e reconstrução tipográfica.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

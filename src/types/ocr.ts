@@ -1,0 +1,65 @@
+export type FontKey =
+  | 'eb-garamond'
+  | 'crimson-pro'
+  | 'cormorant-garamond'
+  | 'playfair-display'
+  | 'libre-baskerville'
+  | 'zilla-slab'
+  | 'unifrakturmaguntia'
+  | 'pirata-one'
+  | 'dancing-script'
+  | 'plus-jakarta-sans'
+  | 'dm-sans'
+  | 'courier-prime'
+  | 'jetbrains-mono';
+
+export type LanguageMode = 'auto' | 'pt-BR' | 'en';
+export type PrecisionMode = 'fast' | 'balanced' | 'maximum' | 'heavy';
+export type ExportMode = 'reconstructed' | 'searchable-overlay';
+
+export interface IllustrationRegion {
+  id: string;
+  label: string;
+  kind: 'drawing' | 'engraving' | 'diagram' | 'photo' | 'ornament' | 'border' | 'signature' | string;
+  ymin: number;
+  xmin: number;
+  ymax: number;
+  xmax: number;
+}
+
+export interface TextBlock {
+  id: string;
+  text: string;
+  role: 'title' | 'heading' | 'body' | 'caption' | 'footnote' | 'header' | 'quote' | 'dropcap' | string;
+  fontKey: FontKey;
+  fontWeight: 'normal' | 'bold';
+  fontStyle: 'normal' | 'italic';
+  alignment: 'left' | 'center' | 'right' | 'justify';
+  fontSizePt: number;
+  colorHex: string;
+  ymin: number;
+  xmin: number;
+  ymax: number;
+  xmax: number;
+  confidence: number;
+}
+
+export interface PageOcrResult {
+  pageNumber: number;
+  widthPt: number;
+  heightPt: number;
+  detectedLanguage: string;
+  dominantFontFamily: FontKey;
+  paperTintHex: string;
+  illustrations: IllustrationRegion[];
+  textBlocks: TextBlock[];
+  previewImageUrl?: string;
+  status: 'pending' | 'processing' | 'done' | 'error';
+  errorMessage?: string;
+}
+
+export interface PdfDocumentMeta {
+  fileName: string;
+  fileSizeBytes: number;
+  totalPages: number;
+}
