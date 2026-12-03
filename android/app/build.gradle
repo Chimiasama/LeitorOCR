@@ -23,6 +23,11 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    lint {
+        // AGP 9.4.1 can crash in SarifReporter after the checks finish.
+        // Keep lint enforcement and the standard HTML, XML and text reports.
+        sarifReport = false
+    }
     buildTypes {
         release {
             minifyEnabled true

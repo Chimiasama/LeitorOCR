@@ -27,6 +27,7 @@ export function recognizePage(
           workerBlobURL: false,
           corePath: assets,
           langPath: assets,
+          gzip: false,
           cacheMethod: 'none',
           errorHandler: (error) => reject(new Error(String(error))),
         }).then(resolve, reject);

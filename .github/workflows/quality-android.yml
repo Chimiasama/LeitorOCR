@@ -79,8 +79,9 @@ jobs:
         working-directory: android
       - run: |
           "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify android/app/build/outputs/apk/debug/app-debug.apk
-          unzip -l android/app/build/outputs/apk/debug/app-debug.apk | grep -F 'assets/public/ocr/por.traineddata.gz'
-          unzip -l android/app/build/outputs/apk/debug/app-debug.apk | grep -F 'assets/public/ocr/eng.traineddata.gz'
+          for lang in por eng; do
+            unzip -p android/app/build/outputs/apk/debug/app-debug.apk "assets/public/ocr/$lang.traineddata" | cmp "dist/ocr/$lang.traineddata" -
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: LeitorOCR-Android-debug

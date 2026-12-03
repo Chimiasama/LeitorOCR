@@ -16,6 +16,8 @@ for (const name of [
 }
 for (const language of ['por', 'eng']) {
   const model = require(`@tesseract.js-data/${language}`);
-  const name = `${language}.traineddata.gz`;
-  await copyFile(join(model.langPath, name), new URL(name, output));
+  const name = `${language}.traineddata`;
+  // Android strips .gz suffixes during asset merging. Tesseract detects gzip
+  // from the bytes, so the same compressed model can use this name everywhere.
+  await copyFile(join(model.langPath, `${name}.gz`), new URL(name, output));
 }
