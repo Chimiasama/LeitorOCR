@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">LeitorOCR</string>
+    <string name="title_activity_main">LeitorOCR</string>
+    <string name="package_name">com.chimiasama.leitorocr</string>
+    <string name="custom_url_scheme">com.chimiasama.leitorocr</string>
+</resources>

@@ -1,3 +1,4 @@
+import { drawSearchablePage } from './preservePdf';
 import { PDFDocument, rgb, type PDFFont } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import type * as pdfjsLib from 'pdfjs-dist';
@@ -277,7 +278,7 @@ export async function buildFaithfulPdf({
   const fallbackFont = await getEmbeddedFont('eb-garamond', 'normal', 'normal');
 
   const exportPages = pages
-    .filter((p) => p.status === 'done' || p.status === 'error')
+    .filter((p) => mode === 'searchable-overlay' || p.status === 'done' || p.status === 'error')
     .sort((a, b) => a.pageNumber - b.pageNumber);
 
   if (exportPages.length === 0) {
@@ -307,7 +308,9 @@ export async function buildFaithfulPdf({
     }
 
     const pdfPage = outDoc.addPage([widthPt, heightPt]);
-    const normalizedBlocks = normalizeTextBlocksLayout(pageData.textBlocks);
+    const normalizedBlocks = mode === 'searchable-overlay'
+      ? pageData.textBlocks
+      : normalizeTextBlocksLayout(pageData.textBlocks);
 
     if (mode === 'searchable-overlay' || pageData.status === 'error') {
       if (canvas) {
@@ -330,9 +333,12 @@ export async function buildFaithfulPdf({
         canvas.width = 0;
         canvas.height = 0;
       }
-      if (pageData.status === 'error') {
-        continue;
+      if (pageData.status === 'done' && mode === 'searchable-overlay') {
+        drawSearchablePage(pdfPage, fallbackFont, normalizedBlocks, (x, y) => [
+          x * widthPt / 1000, heightPt - y * heightPt / 1000,
+        ]);
       }
+      continue;
     } else {
       // Pass 1: Clean archival paper background + cropped compact JPEG illustrations
       const paperColor = hexToRgb(pageData.paperTintHex, { r: 0.99, g: 0.985, b: 0.97 });
@@ -412,7 +418,7 @@ export async function buildFaithfulPdf({
       }
 
       const textColor = hexToRgb(block.colorHex, { r: 0.1, g: 0.1, b: 0.1 });
-      const opacity = mode === 'searchable-overlay' ? 0 : 1;
+      const opacity = 1;
 
       for (let li = 0; li < lines.length; li++) {
         const line = lines[li];

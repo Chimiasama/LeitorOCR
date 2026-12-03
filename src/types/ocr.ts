@@ -15,7 +15,7 @@ export type FontKey =
 
 export type LanguageMode = 'auto' | 'pt-BR' | 'en';
 export type PrecisionMode = 'fast' | 'balanced' | 'maximum' | 'heavy';
-export type ExportMode = 'reconstructed' | 'searchable-overlay';
+export type ExportMode = 'reconstructed' | 'searchable-overlay' | 'preserve-scan';
 
 export interface IllustrationRegion {
   id: string;
@@ -30,6 +30,7 @@ export interface IllustrationRegion {
 export interface TextBlock {
   id: string;
   text: string;
+  lines?: Array<{ text: string; xmin: number; xmax: number; ymin: number; ymax: number }>;
   role: 'title' | 'heading' | 'body' | 'caption' | 'footnote' | 'header' | 'quote' | 'dropcap' | string;
   fontKey: FontKey;
   fontWeight: 'normal' | 'bold';

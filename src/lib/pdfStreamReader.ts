@@ -82,7 +82,6 @@ export async function openLargePdfStream(file: File): Promise<StreamedPdfHandle>
 
 export interface RenderedPageBitmap {
   dataUrl: string;
-  base64: string;
   mimeType: 'image/jpeg' | 'image/png';
   pixelWidth: number;
   pixelHeight: number;
@@ -127,7 +126,7 @@ export async function renderPdfPageForOcr(
 
   const effectiveDpi = heavyEnhance ? Math.max(targetDpi, 360) : targetDpi;
   const desiredScale = effectiveDpi / 72;
-  const capPx = heavyEnhance ? 3100 : targetDpi <= 220 ? 1850 : 2300;
+  const capPx = heavyEnhance ? 3800 : targetDpi <= 220 ? 1850 : 2300;
   const maxDimension = Math.max(widthPt, heightPt) * desiredScale;
   const clampedScale = maxDimension > capPx ? capPx / Math.max(widthPt, heightPt) : desiredScale;
 
@@ -168,11 +167,9 @@ export async function renderPdfPageForOcr(
   const isBlank = detectBlankCanvas(ctx, canvas.width, canvas.height);
   const jpegQuality = heavyEnhance ? 0.94 : targetDpi <= 220 ? 0.84 : 0.89;
   const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
-  const base64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
 
   const result: RenderedPageBitmap = {
     dataUrl,
-    base64,
     mimeType: 'image/jpeg',
     pixelWidth: canvas.width,
     pixelHeight: canvas.height,

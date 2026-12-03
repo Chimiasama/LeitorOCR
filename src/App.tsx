@@ -12,8 +12,11 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
-import { FONT_CATALOG, FONT_MAP, resolveFontKey } from './lib/fontCatalog';
+import { FONT_CATALOG, resolveFontKey } from './lib/fontCatalog';
 import { openLargePdfStream, renderPdfPageForOcr, type StreamedPdfHandle } from './lib/pdfStreamReader';
+import { recognizePage } from './lib/localOcr';
+import { addSearchableLayer } from './lib/preservePdf';
+import { shareExport, usesNativeExports } from './lib/saveExport';
 import { buildFaithfulPdf } from './lib/pdfReconstructor';
 import { generateSampleScannedPdf } from './lib/sampleScannedPdf';
 import { PageInspector, type NormalizedBox } from './components/PageInspector';
@@ -40,7 +43,7 @@ function formatBytes(bytes: number): string {
   return `${mb.toFixed(1)} MB`;
 }
 
-const MAX_CACHED_PREVIEWS = 18;
+const MAX_CACHED_PREVIEWS = 5;
 
 export default function App() {
   const [activeSection, setActiveSection] = useState<ActiveSection>('studio');
@@ -56,7 +59,10 @@ export default function App() {
   const [globalFontOverride, setGlobalFontOverride] = useState<FontKey | 'auto'>('auto');
   const [precisionMode, setPrecisionMode] = useState<PrecisionMode>('fast');
   const [targetDpi, setTargetDpi] = useState<number>(200);
-  const [concurrency, setConcurrency] = useState<number>(2);
+
+  const [onlyErrors, setOnlyErrors] = useState(false);
+  const pageJumpRef = useRef<HTMLInputElement>(null);
+  const inspectorRef = useRef<HTMLElement>(null);
   const [rangeStart, setRangeStart] = useState<number>(1);
   const [rangeEnd, setRangeEnd] = useState<number>(1);
 
@@ -76,10 +82,12 @@ export default function App() {
   } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const sourceFileRef = useRef<File | null>(null);
   const pdfHandleRef = useRef<StreamedPdfHandle | null>(null);
   const pauseRequestedRef = useRef<boolean>(false);
   const isMountedRef = useRef<boolean>(true);
   const previewOrderRef = useRef<number[]>([]);
+  const pendingQueueRef = useRef<number[]>([]);
   const lastExportUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -101,6 +109,7 @@ export default function App() {
     pauseRequestedRef.current = true;
     setIsRunning(false);
     setIsPaused(false);
+    pendingQueueRef.current = [];
 
     try {
       pdfHandleRef.current?.cleanup();
@@ -109,6 +118,7 @@ export default function App() {
 
       const handle = await openLargePdfStream(file);
       pdfHandleRef.current = handle;
+      sourceFileRef.current = file;
 
       const meta: PdfDocumentMeta = {
         fileName: file.name,
@@ -140,6 +150,10 @@ export default function App() {
       setDocMeta(meta);
       setPages(initialPages);
       setSelectedPageNum(1);
+      setOnlyErrors(false);
+      setLastExportedFile(null);
+      if (lastExportUrlRef.current) URL.revokeObjectURL(lastExportUrlRef.current);
+      lastExportUrlRef.current = null;
       setRangeStart(1);
       setRangeEnd(handle.totalPages);
       setActiveSection('studio');
@@ -165,37 +179,6 @@ export default function App() {
     }
   }, [loadPdfFile]);
 
-  // Lazy-render preview image if user selects a page whose bitmap isn't cached yet
-  useEffect(() => {
-    const handle = pdfHandleRef.current;
-    if (!handle || !docMeta) return;
-    const current = pages.find((p) => p.pageNumber === selectedPageNum);
-    if (!current || current.previewImageUrl) return;
-
-    let cancelled = false;
-    renderPdfPageForOcr(handle.pdfDoc, selectedPageNum, 180)
-      .then((rendered) => {
-        if (cancelled || !isMountedRef.current) return;
-        setPages((prev) =>
-          prev.map((p) =>
-            p.pageNumber === selectedPageNum
-              ? {
-                  ...p,
-                  widthPt: rendered.widthPt,
-                  heightPt: rendered.heightPt,
-                  previewImageUrl: rendered.dataUrl,
-                }
-              : p,
-          ),
-        );
-      })
-      .catch(() => {});
-
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedPageNum, docMeta, pages]);
-
   const cachePreviewBounded = useCallback((pageNum: number, dataUrl: string) => {
     const order = previewOrderRef.current.filter((n) => n !== pageNum);
     order.push(pageNum);
@@ -208,14 +191,36 @@ export default function App() {
     return { dataUrl, evicted };
   }, []);
 
+  const selectedPreview = pages.find((page) => page.pageNumber === selectedPageNum)?.previewImageUrl;
+  useEffect(() => {
+    const handle = pdfHandleRef.current;
+    if (!handle || !docMeta || selectedPreview) return;
+
+    let cancelled = false;
+    renderPdfPageForOcr(handle.pdfDoc, selectedPageNum, 180)
+      .then((rendered) => {
+        if (cancelled || !isMountedRef.current || pdfHandleRef.current !== handle) return;
+        const { evicted } = cachePreviewBounded(selectedPageNum, rendered.dataUrl);
+        setPages((previous) => previous.map((page) => {
+          if (page.pageNumber === selectedPageNum) {
+            return { ...page, widthPt: rendered.widthPt, heightPt: rendered.heightPt, previewImageUrl: rendered.dataUrl };
+          }
+          return evicted.includes(page.pageNumber) ? { ...page, previewImageUrl: undefined } : page;
+        }));
+      })
+      .catch(() => {});
+
+    return () => { cancelled = true; };
+  }, [selectedPageNum, selectedPreview, docMeta, cachePreviewBounded]);
+
   const processSinglePage = useCallback(
     async (
       pageNumber: number,
       options?: { heavy?: boolean },
-    ): Promise<{ ok: boolean; fatalAuth?: boolean; transient?: boolean }> => {
+    ): Promise<{ ok: boolean }> => {
       const handle = pdfHandleRef.current;
       if (!handle) return { ok: false };
-      const useHeavy = Boolean(options?.heavy);
+      const useHeavy = options?.heavy ?? (precisionMode === 'heavy' || precisionMode === 'balanced');
 
       setPages((prev) =>
         prev.map((p) =>
@@ -227,9 +232,10 @@ export default function App() {
         const rendered = await renderPdfPageForOcr(
           handle.pdfDoc,
           pageNumber,
-          useHeavy ? 360 : targetDpi,
+          useHeavy ? 360 : precisionMode === 'maximum' ? Math.max(260, targetDpi) : targetDpi,
           useHeavy,
         );
+        if (pdfHandleRef.current !== handle) return { ok: false };
         const { dataUrl, evicted } = cachePreviewBounded(pageNumber, rendered.dataUrl);
 
         setPages((prev) =>
@@ -270,72 +276,18 @@ export default function App() {
           return { ok: true };
         }
 
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), useHeavy ? 62000 : 35000);
-
-        let response: Response;
-        try {
-          response = await fetch('/api/ocr-page', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: controller.signal,
-            body: JSON.stringify({
-              imageBase64: rendered.base64,
-              mimeType: rendered.mimeType,
-              pageNumber,
-              languageMode,
-              fontHint,
-              precisionMode: useHeavy ? 'heavy' : precisionMode,
-              pageWidthPt: rendered.widthPt,
-              pageHeightPt: rendered.heightPt,
-            }),
-          });
-        } finally {
-          clearTimeout(timeoutId);
+        const textBlocks = await recognizePage(
+          rendered.dataUrl,
+          languageMode,
+          rendered.pixelWidth,
+          rendered.pixelHeight,
+          rendered.heightPt,
+          resolveFontKey(fontHint),
+        );
+        if (pdfHandleRef.current !== handle) return { ok: false };
+        if (!textBlocks.length && !rendered.isBlank) {
+          throw new Error('Nenhum texto encontrado. Confira a página ou tente a leitura detalhada.');
         }
-
-        const payload = await response.json();
-        if (!response.ok) {
-          const err = new Error(payload?.error || `Erro HTTP ${response.status}`) as Error & {
-            status?: number;
-          };
-          err.status = response.status;
-          throw err;
-        }
-
-        const illustrations = Array.isArray(payload.illustrations)
-          ? payload.illustrations.map((ill: Record<string, unknown>, idx: number) => ({
-              id: `ill-${pageNumber}-${idx}`,
-              label: String(ill.label || `Ilustração ${idx + 1}`),
-              kind: String(ill.kind || 'drawing'),
-              ymin: Number(ill.ymin ?? 0),
-              xmin: Number(ill.xmin ?? 0),
-              ymax: Number(ill.ymax ?? 100),
-              xmax: Number(ill.xmax ?? 100),
-            }))
-          : [];
-
-        const textBlocks: TextBlock[] = Array.isArray(payload.textBlocks)
-          ? payload.textBlocks.map((blk: Record<string, unknown>, idx: number) => ({
-              id: `blk-${pageNumber}-${idx}`,
-              text: String(blk.text || ''),
-              role: String(blk.role || 'body'),
-              fontKey: resolveFontKey(String(blk.fontKey || payload.dominantFontFamily || 'eb-garamond')),
-              fontWeight: blk.fontWeight === 'bold' ? 'bold' : 'normal',
-              fontStyle: blk.fontStyle === 'italic' ? 'italic' : 'normal',
-              alignment:
-                blk.alignment === 'center' || blk.alignment === 'right' || blk.alignment === 'justify'
-                  ? blk.alignment
-                  : 'left',
-              fontSizePt: Number(blk.fontSizePt || 11),
-              colorHex: String(blk.colorHex || '#1A1817'),
-              ymin: Number(blk.ymin ?? 0),
-              xmin: Number(blk.xmin ?? 0),
-              ymax: Number(blk.ymax ?? 100),
-              xmax: Number(blk.xmax ?? 100),
-              confidence: Number(blk.confidence ?? 95),
-            }))
-          : [];
 
         if (!isMountedRef.current) return { ok: true };
         setPages((prev) =>
@@ -344,10 +296,8 @@ export default function App() {
               ? {
                   ...p,
                   status: 'done',
-                  detectedLanguage: String(payload.detectedLanguage || 'pt-BR'),
-                  dominantFontFamily: resolveFontKey(String(payload.dominantFontFamily || 'eb-garamond')),
-                  paperTintHex: String(payload.paperTintHex || '#FCFBF7'),
-                  illustrations,
+                  detectedLanguage: languageMode === 'auto' ? 'Português + inglês' : languageMode,
+                  dominantFontFamily: resolveFontKey(fontHint),
                   textBlocks,
                 }
               : p,
@@ -355,25 +305,15 @@ export default function App() {
         );
         return { ok: true };
       } catch (err: unknown) {
-        const status = (err as { status?: number })?.status;
-        const isAbort = err instanceof DOMException && err.name === 'AbortError';
-        const message = isAbort
-          ? 'Tempo limite excedido (35s). Tente novamente ou use o modo Rápido.'
-          : err instanceof Error
-            ? err.message
-            : 'Erro desconhecido no OCR.';
-        if (!isMountedRef.current) return { ok: false };
+        const message = err instanceof Error ? err.message : 'Erro desconhecido no OCR.';
+        if (!isMountedRef.current || pdfHandleRef.current !== handle) return { ok: false };
         setPages((prev) =>
           prev.map((p) =>
             p.pageNumber === pageNumber ? { ...p, status: 'error', errorMessage: message } : p,
           ),
         );
         setQueueError(message);
-        return {
-          ok: false,
-          fatalAuth: status === 403,
-          transient: status === 503 || status === 429 || isAbort,
-        };
+        return { ok: false };
       }
     },
     [cachePreviewBounded, fontHint, languageMode, precisionMode, selectedPageNum, targetDpi],
@@ -381,7 +321,7 @@ export default function App() {
 
   const runPageQueue = useCallback(
     async (pageNumbers: number[]) => {
-      if (!docMeta || isRunning || pageNumbers.length === 0) return;
+      if (!docMeta || isRunning || pages.some((page) => page.status === 'processing') || pageNumbers.length === 0) return;
 
       pauseRequestedRef.current = false;
       setIsPaused(false);
@@ -389,34 +329,18 @@ export default function App() {
       setQueueError(null);
 
       let cursor = 0;
-      const workerCount = Math.max(1, Math.min(concurrency, pageNumbers.length));
+
 
       const worker = async () => {
         while (cursor < pageNumbers.length) {
-          if (pauseRequestedRef.current || !isMountedRef.current) return;
+          if (pauseRequestedRef.current || !isMountedRef.current) break;
           const pageNum = pageNumbers[cursor++];
-          setSelectedPageNum(pageNum);
-
-          let outcome = await processSinglePage(pageNum);
-          if (outcome.fatalAuth) {
-            pauseRequestedRef.current = true;
-            return;
-          }
-          // One automatic client-side retry after gentle cooldown if transient 503/timeout occurred
-          if (!outcome.ok && outcome.transient && !pauseRequestedRef.current && isMountedRef.current) {
-            await new Promise((r) => setTimeout(r, 1400));
-            if (!pauseRequestedRef.current && isMountedRef.current) {
-              outcome = await processSinglePage(pageNum);
-              if (outcome.fatalAuth) {
-                pauseRequestedRef.current = true;
-                return;
-              }
-            }
-          }
+          await processSinglePage(pageNum);
         }
       };
 
-      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      await worker();
+      pendingQueueRef.current = pageNumbers.slice(cursor);
 
       if (isMountedRef.current) {
         setIsRunning(false);
@@ -425,19 +349,23 @@ export default function App() {
         }
       }
     },
-    [concurrency, docMeta, isRunning, processSinglePage],
+    [docMeta, isRunning, pages, processSinglePage],
   );
 
   const handleStartOcr = useCallback(async () => {
     if (!docMeta) return;
     const start = Math.max(1, Math.min(rangeStart, docMeta.totalPages));
     const end = Math.max(start, Math.min(rangeEnd, docMeta.totalPages));
+    if (isPaused && pendingQueueRef.current.length) {
+      await runPageQueue(pendingQueueRef.current);
+      return;
+    }
     const list: number[] = [];
     for (let p = start; p <= end; p++) {
       list.push(p);
     }
     await runPageQueue(list);
-  }, [docMeta, rangeEnd, rangeStart, runPageQueue]);
+  }, [docMeta, isPaused, rangeEnd, rangeStart, runPageQueue]);
 
   const handleRetryErrors = useCallback(async () => {
     const errorPageNumbers = pages.filter((p) => p.status === 'error').map((p) => p.pageNumber);
@@ -447,7 +375,6 @@ export default function App() {
   const handlePauseOcr = () => {
     pauseRequestedRef.current = true;
     setIsPaused(true);
-    setIsRunning(false);
   };
 
   const handleUpdateTextBlock = (pageNumber: number, blockId: string, patch: Partial<TextBlock>) => {
@@ -456,7 +383,7 @@ export default function App() {
         p.pageNumber === pageNumber
           ? {
               ...p,
-              textBlocks: p.textBlocks.map((b) => (b.id === blockId ? { ...b, ...patch } : b)),
+              textBlocks: p.textBlocks.map((b) => (b.id === blockId ? { ...b, ...patch, lines: patch.text === undefined ? b.lines : undefined } : b)),
             }
           : p,
       ),
@@ -559,55 +486,28 @@ export default function App() {
       ctx.drawImage(img, sx, sy, sw, sh, 0, 0, cropCanvas.width, cropCanvas.height);
 
       const dataUrl = cropCanvas.toDataURL('image/jpeg', 0.92);
-      const cropBase64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
+      const width = cropCanvas.width;
+      const height = cropCanvas.height;
       cropCanvas.width = 0;
       cropCanvas.height = 0;
 
       const cropHeightPt = ((box.ymax - box.ymin) / 1000) * (targetPage.heightPt || 842);
-
-      const resp = await fetch('/api/ocr-crop', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64: cropBase64,
-          mimeType: 'image/jpeg',
-          languageMode,
-          fontHint,
-          cropHeightPt,
-        }),
-      });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setQueueError(data?.error || 'Erro ao ler o trecho selecionado.');
-        return;
-      }
-
-      if (data.isIllustration && !String(data.text || '').trim()) {
-        handleAddIllustration(pageNumber, {
-          id: `ill-crop-${Date.now()}`,
-          label: 'Ilustração selecionada',
-          kind: 'drawing',
-          ...box,
-        });
-        return;
-      }
-
-      const textVal = String(data.text || '').trim();
-      if (!textVal) return;
+      const blocks = await recognizePage(
+        dataUrl, languageMode, width, height, cropHeightPt, resolveFontKey(fontHint), true,
+      );
+      const textVal = blocks.map((block) => block.text).join('\n\n');
+      if (!textVal) throw new Error('Nenhum texto encontrado na área selecionada.');
 
       handleAddTextBlock(pageNumber, {
         id: `blk-crop-${Date.now()}`,
         text: textVal,
         role: 'body',
-        fontKey: resolveFontKey(String(data.fontKey || targetPage.dominantFontFamily)),
-        fontWeight: data.fontWeight === 'bold' ? 'bold' : 'normal',
-        fontStyle: data.fontStyle === 'italic' ? 'italic' : 'normal',
-        alignment:
-          data.alignment === 'center' || data.alignment === 'right' || data.alignment === 'justify'
-            ? data.alignment
-            : 'left',
-        fontSizePt: Number(data.fontSizePt || 11),
-        colorHex: String(data.colorHex || '#1A1817'),
+        fontKey: resolveFontKey(fontHint),
+        fontWeight: 'normal',
+        fontStyle: 'normal',
+        alignment: 'left',
+        fontSizePt: blocks[0].fontSizePt,
+        colorHex: '#1A1817',
         ...box,
         confidence: 99,
       });
@@ -615,7 +515,11 @@ export default function App() {
     [fontHint, languageMode, pages],
   );
 
-  const triggerDownload = (blob: Blob, filename: string) => {
+  const triggerDownload = async (blob: Blob, filename: string) => {
+    if (usesNativeExports()) {
+      await shareExport(blob, filename);
+      return;
+    }
     if (lastExportUrlRef.current) {
       URL.revokeObjectURL(lastExportUrlRef.current);
     }
@@ -637,23 +541,26 @@ export default function App() {
     if (!handle || !docMeta) return;
     setExportError(null);
     setIsExporting(true);
-    const exportTotal = pages.filter((p) => p.status === 'done' || p.status === 'error').length;
+    const exportTotal = docMeta.totalPages;
     setExportProgress({ current: 0, total: exportTotal });
 
     try {
-      const pdfBytes = await buildFaithfulPdf({
+      const onProgress = (current: number, total: number) => setExportProgress({ current, total });
+      const pdfBytes = mode === 'preserve-scan' && sourceFileRef.current
+        ? await addSearchableLayer(sourceFileRef.current, handle.pdfDoc, pages, onProgress)
+        : await buildFaithfulPdf({
         pdfProxy: handle.pdfDoc,
         pages,
         mode,
         globalFontOverride,
-        onProgress: (current, total) => setExportProgress({ current, total }),
+        onProgress,
       });
 
-      const safeBytes = new Uint8Array(pdfBytes);
-      const blob = new Blob([safeBytes], { type: 'application/pdf' });
+      const bytes = pdfBytes as Uint8Array<ArrayBuffer>;
+      const blob = new Blob([bytes], { type: 'application/pdf' });
       const baseName = docMeta.fileName.replace(/\.pdf$/i, '');
-      const suffix = mode === 'reconstructed' ? '_reconstruido_ocr.pdf' : '_pesquisavel_ocr.pdf';
-      triggerDownload(blob, `${baseName}${suffix}`);
+      const suffix = mode === 'reconstructed' ? '_reconstruido_ocr.pdf' : mode === 'searchable-overlay' ? '_compacto_ocr.pdf' : '_pesquisavel_ocr.pdf';
+      await triggerDownload(blob, `${baseName}${suffix}`);
     } catch (err: unknown) {
       setExportError(err instanceof Error ? err.message : 'Erro ao gerar arquivo PDF final.');
     } finally {
@@ -662,26 +569,34 @@ export default function App() {
     }
   };
 
-  const handleExportTxt = () => {
+  const handleExportTxt = async () => {
     if (!docMeta) return;
-    const completed = pages.filter((p) => p.status === 'done');
-    const content = completed
+    setExportError(null);
+    const content = pages
       .map(
         (p) =>
-          `=== Página ${p.pageNumber} ===\n\n${p.textBlocks.map((b) => b.text).join('\n\n')}`,
+          `=== Página ${p.pageNumber} ===\n\n${p.status === 'done' ? p.textBlocks.map((b) => b.text).join('\n\n') : '[OCR pendente ou com falha]'}`,
       )
       .join('\n\n\n');
 
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    triggerDownload(blob, `${docMeta.fileName.replace(/\.pdf$/i, '')}_texto_extraido.txt`);
+    try {
+      await triggerDownload(blob, `${docMeta.fileName.replace(/\.pdf$/i, '')}_texto_extraido.txt`);
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : 'Não foi possível salvar o texto.');
+    }
   };
 
   const completedPagesCount = pages.filter((p) => p.status === 'done').length;
-  const exportablePagesCount = pages.filter((p) => p.status === 'done' || p.status === 'error').length;
+  const selectPage = (page: number) => {
+    setSelectedPageNum(page);
+    if (window.matchMedia('(max-width: 1023px)').matches) inspectorRef.current?.scrollIntoView();
+  };
+  const busy = isOpeningPdf || isExporting || isRunning || pages.some((page) => page.status === 'processing');
   const activePage = pages.find((p) => p.pageNumber === selectedPageNum) ?? null;
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+    <div className="min-h-dvh lg:h-dvh flex flex-col bg-slate-50 text-slate-900">
       <input
         ref={fileInputRef}
         type="file"
@@ -689,7 +604,7 @@ export default function App() {
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
-          if (f) void loadPdfFile(f);
+          if (f && !busy) void loadPdfFile(f);
           e.target.value = '';
         }}
       />
@@ -705,7 +620,7 @@ export default function App() {
           }}
           className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
         >
-          FolioOCR Studio
+          LeitorOCR
         </a>
 
         {/* Zone 2: 4 Single-line Navigation Links */}
@@ -760,6 +675,7 @@ export default function App() {
         <div className="flex items-center shrink-0">
           <button
             type="button"
+            disabled={busy}
             onClick={() => fileInputRef.current?.click()}
             className="px-4 py-2 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
           >
@@ -816,11 +732,11 @@ export default function App() {
           <div className="max-w-[960px] mx-auto px-6 py-10 space-y-6">
             <div className="border-b border-slate-200 pb-5 space-y-1.5">
               <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-                Exportação de PDF Reconstruído e Texto
+                Exportar PDF e texto
               </h1>
               <p className="text-sm text-slate-600">
                 {docMeta
-                  ? `${docMeta.fileName} · ${exportablePagesCount} de ${docMeta.totalPages} páginas prontas para exportação (páginas de imagem preservadas integralmente).`
+                  ? `${docMeta.fileName} · ${completedPagesCount} de ${docMeta.totalPages} páginas com OCR. O PDF mantém todas as páginas.`
                   : 'Carregue e processe um PDF no Estúdio OCR para habilitar a geração do documento final.'}
               </p>
             </div>
@@ -852,47 +768,48 @@ export default function App() {
               <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between gap-5">
                 <div className="space-y-2">
                   <h2 className="text-base font-semibold text-slate-900">
-                    PDF Reconstruído Fiel (Texto Vetorial + Desenhos)
+                    PDF pesquisável · preservar digitalização
                   </h2>
                   <p className="text-sm text-slate-600 leading-relaxed">
-                    Substitui toda a mancha de texto digitalizada por tipografia vetorial nítida (fontes góticas, serifadas, caligráficas ou sem serifa embarcadas) enquanto recorta e preserva em alta resolução todos os desenhos, gravuras e diagramas originais.
+                    Mantém as páginas originais e adiciona texto invisível onde o OCR já foi concluído.
                   </p>
                 </div>
                 <button
                   type="button"
-                  disabled={exportablePagesCount === 0 || isExporting}
-                  onClick={() => void handleExportPdf('reconstructed')}
+                  disabled={completedPagesCount === 0 || isExporting}
+                  onClick={() => void handleExportPdf('preserve-scan')}
                   className="w-full min-h-[44px] py-2.5 px-4 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-45 transition-colors inline-flex items-center justify-center gap-2"
                 >
                   {isExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-                  Baixar PDF Reconstruído ({exportablePagesCount} págs.)
+                  Baixar PDF pesquisável
                 </button>
               </div>
 
               <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between gap-5">
                 <div className="space-y-2">
                   <h2 className="text-base font-semibold text-slate-900">
-                    PDF Pesquisável (Scan Original + Camada OCR)
+                    PDF compacto · imagens recomprimidas
                   </h2>
                   <p className="text-sm text-slate-600 leading-relaxed">
-                    Mantém 100% da aparência visual exata da digitalização original e adiciona uma camada de texto vetorial invisível posicionada milimetricamente sobre cada parágrafo, tornando o livro inteiro selecionável e pesquisável.
+                    Mantém a disposição das páginas e reduz a resolução das imagens. O tamanho final depende da digitalização.
                   </p>
                 </div>
                 <button
                   type="button"
-                  disabled={exportablePagesCount === 0 || isExporting}
+                  disabled={completedPagesCount === 0 || isExporting}
                   onClick={() => void handleExportPdf('searchable-overlay')}
                   className="w-full min-h-[44px] py-2.5 px-4 text-xs font-medium text-slate-900 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-45 transition-colors inline-flex items-center justify-center gap-2"
                 >
                   {isExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
-                  Baixar PDF Pesquisável ({exportablePagesCount} págs.)
+                  Baixar PDF compacto
                 </button>
               </div>
+
             </div>
 
             {isExporting && exportProgress && (
               <div className="bg-white border border-slate-200 rounded-xl p-4 flex items-center justify-between text-xs text-slate-700">
-                <span>Montando páginas vetoriais e embutindo fontes tipográficas...</span>
+                <span>Gerando PDF…</span>
                 <span className="font-mono tabular-nums font-semibold">
                   {exportProgress.current} / {exportProgress.total}
                 </span>
@@ -901,9 +818,9 @@ export default function App() {
 
             <div className="bg-white border border-slate-200 rounded-xl p-5 flex items-center justify-between gap-4">
               <div>
-                <h3 className="text-sm font-semibold text-slate-900">Exportar Texto Integral (.txt)</h3>
+                <h3 className="text-sm font-semibold text-slate-900">Texto por página (.txt)</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Texto extraído de todas as páginas concluídas, ordenado página por página.
+                  Blocos em ordem de leitura. Páginas pendentes ou com falha são marcadas.
                 </p>
               </div>
               <button
@@ -921,9 +838,9 @@ export default function App() {
       )}
 
       {activeSection === 'studio' && (
-        <main className="flex-1 flex flex-col lg:flex-row min-h-0">
+        <main className="flex-1 flex flex-col lg:flex-row min-h-0 lg:overflow-hidden">
           {/* Left Workspace Sidebar (280px) */}
-          <aside className="w-full lg:w-[290px] bg-white border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col shrink-0 lg:max-h-[calc(100vh-3.5rem)]">
+          <aside className="w-full lg:w-[290px] bg-white border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col shrink-0 lg:min-h-0 lg:overflow-y-auto">
             <div className="p-4 border-b border-slate-200 space-y-4">
               {docMeta ? (
                 <div className="space-y-1">
@@ -938,11 +855,14 @@ export default function App() {
                 <div className="space-y-1">
                   <p className="text-xs font-semibold text-slate-900">Nenhum PDF carregado</p>
                   <p className="text-xs text-slate-500">
-                    Leitura direta por blocos (suporta 200–300+ MB)
+                    OCR no dispositivo, sem chave de API.
                   </p>
                 </div>
               )}
 
+              {docMeta && <details className="text-xs text-slate-700">
+                <summary className="cursor-pointer py-2 font-semibold">Configurações de leitura</summary>
+                <div className="space-y-3">
               {/* Language Mode */}
               <div className="space-y-1.5">
                 <span className="text-xs font-medium text-slate-700 block">Idioma do Documento</span>
@@ -972,13 +892,13 @@ export default function App() {
 
               {/* Font Hint / Profile */}
               <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-slate-700">Perfil Tipográfico</span>
+                <span className="text-xs font-medium text-slate-700">Fonte de edição</span>
                 <select
                   value={fontHint}
                   onChange={(e) => setFontHint(e.target.value as FontKey | 'auto')}
                   className="w-full h-9 px-2.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900"
                 >
-                  <option value="auto">Automático (Detectar por bloco)</option>
+                  <option value="auto">Padrão (EB Garamond)</option>
                   {FONT_CATALOG.map((f) => (
                     <option key={f.key} value={f.key}>
                       {f.label}
@@ -996,9 +916,9 @@ export default function App() {
                     onChange={(e) => setPrecisionMode(e.target.value as PrecisionMode)}
                     className="w-full h-9 px-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900"
                   >
-                    <option value="fast">Rápido e Estável (Flash Lite + Fallback)</option>
-                    <option value="balanced">Equilibrado (Gótica / Serifa)</option>
-                    <option value="maximum">Ortografia Máxima (Revisão Extra)</option>
+                    <option value="fast">Padrão</option>
+                    <option value="balanced">Contraste reforçado</option>
+                    <option value="maximum">Alta resolução</option>
                   </select>
                 </label>
 
@@ -1016,20 +936,12 @@ export default function App() {
                     </select>
                   </label>
 
-                  <label className="block space-y-1">
-                    <span className="text-xs font-medium text-slate-700">Páginas/vez</span>
-                    <select
-                      value={concurrency}
-                      onChange={(e) => setConcurrency(Number(e.target.value))}
-                      className="w-full h-9 px-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 font-mono tabular-nums"
-                    >
-                      <option value={1}>1 (Conservador)</option>
-                      <option value={2}>2 (Rápido)</option>
-                      <option value={3}>3 (Lote Ágil)</option>
-                    </select>
-                  </label>
+
                 </div>
               </div>
+
+                </div>
+              </details>}
 
               {/* Page Range & Action */}
               {docMeta && (
@@ -1064,6 +976,7 @@ export default function App() {
                   {!isRunning ? (
                     <button
                       type="button"
+                      disabled={pages.some((page) => page.status === 'processing')}
                       onClick={() => void handleStartOcr()}
                       className="w-full h-10 px-4 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors inline-flex items-center justify-center gap-2"
                     >
@@ -1081,30 +994,12 @@ export default function App() {
                     </button>
                   )}
 
-                  {exportablePagesCount > 0 && (
+                  {completedPagesCount > 0 && (
                     <div className="space-y-2 pt-1">
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          disabled={isExporting}
-                          onClick={() => void handleExportPdf('reconstructed')}
-                          className="min-h-[40px] px-2.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
-                          title="PDF com texto vetorial e desenhos originais recortados"
-                        >
-                          {isExporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-                          PDF Fiel
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isExporting}
-                          onClick={() => void handleExportPdf('searchable-overlay')}
-                          className="min-h-[40px] px-2.5 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-lg transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
-                          title="PDF com scan original e camada de texto pesquisável"
-                        >
-                          {isExporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-                          Pesquisável
-                        </button>
-                      </div>
+                      <button type="button" onClick={() => setActiveSection('export')}
+                        className="w-full min-h-10 px-3 rounded-lg bg-slate-100 text-xs font-medium">
+                        Exportar PDF e texto
+                      </button>
 
                       {isExporting && exportProgress && (
                         <p className="text-xs text-blue-800 font-mono tabular-nums">
@@ -1152,15 +1047,30 @@ export default function App() {
               )}
             </div>
 
+            {docMeta && (
+              <form className="flex items-center gap-2 border-b px-3 py-2 text-xs" onSubmit={(event) => {
+                event.preventDefault();
+                const page = pageJumpRef.current?.valueAsNumber;
+                if (page && page >= 1 && page <= docMeta.totalPages) selectPage(page);
+              }}>
+                <input ref={pageJumpRef} type="number" min={1} max={docMeta.totalPages} required
+                  aria-label="Número da página" placeholder="Página" className="w-20 rounded border px-2 py-1.5" />
+                <button className="rounded bg-slate-100 px-2 py-1.5">Ir</button>
+                <label className="ml-auto flex items-center gap-1.5">
+                  <input type="checkbox" checked={onlyErrors} onChange={(event) => setOnlyErrors(event.target.checked)} />
+                  Só erros
+                </label>
+              </form>
+            )}
             {/* Compact Page Queue Table */}
-            <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
-              {pages.map((p) => {
+            <div className="max-h-40 lg:max-h-none lg:min-h-40 lg:flex-1 overflow-y-auto divide-y divide-slate-100">
+              {pages.filter((p) => !onlyErrors || p.status === 'error').map((p) => {
                 const isSelected = p.pageNumber === selectedPageNum;
                 return (
                   <button
                     key={p.pageNumber}
                     type="button"
-                    onClick={() => setSelectedPageNum(p.pageNumber)}
+                    onClick={() => selectPage(p.pageNumber)}
                     className={`w-full px-4 h-10 flex items-center justify-between text-xs text-left transition-colors ${
                       isSelected ? 'bg-blue-50/70 text-blue-900 font-medium' : 'hover:bg-slate-50 text-slate-700'
                     }`}
@@ -1170,7 +1080,7 @@ export default function App() {
                     </span>
                     <span className="truncate max-w-[130px] text-slate-500">
                       {p.status === 'done'
-                        ? FONT_MAP[resolveFontKey(p.dominantFontFamily)].label.split(' ')[0]
+                        ? 'Concluída'
                         : p.status === 'processing'
                           ? 'Lendo...'
                           : p.status === 'error'
@@ -1190,7 +1100,7 @@ export default function App() {
           </aside>
 
           {/* Main Inspection Viewport */}
-          <section className="flex-1 min-w-0 flex flex-col bg-slate-50">
+          <section ref={inspectorRef} className="flex-1 min-w-0 min-h-0 flex flex-col bg-slate-50">
             {openError && (
               <div className="m-6 p-4 rounded-xl bg-red-50 border border-red-200 text-sm text-red-800 flex items-center gap-2.5">
                 <AlertCircle className="w-4 h-4 shrink-0" />
@@ -1227,14 +1137,15 @@ export default function App() {
                       OCR Editorial de Alta Precisão Sem Limite de Tamanho
                     </h1>
                     <p className="text-sm text-slate-600 leading-relaxed max-w-xl mx-auto">
-                      Arraste PDFs digitalizados de 200 a 300+ MB. O leitor processa página por página em blocos sob demanda, preserva desenhos e gravuras originais, reconhece 13 famílias tipográficas (incluindo fontes góticas Fraktur) e devolve um PDF reconstruído fiel em Português e Inglês.
+                      Abra um livro digitalizado, confira a leitura de algumas páginas e exporte um PDF pesquisável e um arquivo de texto. O reconhecimento em português e inglês acontece no dispositivo.
                     </p>
                   </div>
 
                   <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
                     <button
                       type="button"
-                      onClick={() => fileInputRef.current?.click()}
+                      disabled={busy}
+            onClick={() => fileInputRef.current?.click()}
                       className="px-5 py-2.5 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors inline-flex items-center gap-2"
                     >
                       <Upload className="w-4 h-4" />
@@ -1252,16 +1163,16 @@ export default function App() {
 
                   <div className="pt-6 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-3 gap-4 text-left text-xs text-slate-600">
                     <div className="space-y-1">
-                      <p className="font-semibold text-slate-900">Zero Limite de 30 MB</p>
-                      <p>Streaming via File.slice em blocos de 256 KB sem carregar o PDF inteiro na RAM.</p>
+                      <p className="font-semibold text-slate-900">Leitura por blocos</p>
+                      <p>O aplicativo abre o PDF progressivamente. A exportação depende da memória disponível.</p>
                     </div>
                     <div className="space-y-1">
                       <p className="font-semibold text-slate-900">Desenhos Preservados</p>
-                      <p>Gravuras, diagramas e ornamentos são recortados e mantidos na posição exata.</p>
+                      <p>O PDF pesquisável mantém as imagens nas páginas originais.</p>
                     </div>
                     <div className="space-y-1">
                       <p className="font-semibold text-slate-900">13 Fontes + Script Python</p>
-                      <p>De gótica Fraktur a serifa clássica, além de pipeline PyMuPDF + Tesseract pronto.</p>
+                      <p>OCR local em português e inglês.</p>
                     </div>
                   </div>
                 </div>
@@ -1269,6 +1180,7 @@ export default function App() {
             ) : (
               <PageInspector
                 page={activePage}
+                queueBusy={isRunning || pages.some((page) => page.status === 'processing')}
                 globalFontOverride={globalFontOverride}
                 onUpdateTextBlock={handleUpdateTextBlock}
                 onAddTextBlock={handleAddTextBlock}

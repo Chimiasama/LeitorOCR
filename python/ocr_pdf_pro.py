@@ -13,6 +13,7 @@ Estratégia em 3 estágios para manter RAM baixa e preservar 100% da qualidade d
 
 import argparse
 import gc
+import hashlib
 import io
 import os
 import shutil
@@ -363,7 +364,17 @@ def process_large_pdf(cfg: OcrConfig) -> None:
     tess_config = f"--oem 1 --psm {cfg.psm} -c preserve_interword_spaces=1"
 
     auto_temp = not bool(cfg.work_dir)
-    work_dir = cfg.work_dir or tempfile.mkdtemp(prefix="folioocr_chunks_")
+    if auto_temp:
+        work_dir = tempfile.mkdtemp(prefix="folioocr_chunks_")
+    else:
+        with open(cfg.input_pdf, "rb") as source:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+        options = (effective_dpi, lang_string, tess_config, cfg.complex_fonts,
+                   cfg.deskew, cfg.mode, cfg.batch_size, cfg.min_confidence)
+        digest.update(repr(options).encode("utf-8"))
+        work_dir = os.path.join(cfg.work_dir, f"v2-{digest.hexdigest()}")
 
     print(
         f"Iniciando pipeline em lotes para '{cfg.input_pdf}' "
@@ -440,7 +451,7 @@ def parse_args() -> OcrConfig:
     parser.add_argument(
         "--work-dir",
         default="",
-        help="Diretório persistente para chunks temporários (permite retomar com --resume)",
+        help="Diretório persistente para retomar lotes do mesmo PDF e das mesmas opções",
     )
     parser.add_argument(
         "--keep-chunks",

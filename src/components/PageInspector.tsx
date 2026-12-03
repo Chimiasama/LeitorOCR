@@ -30,7 +30,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { FONT_CATALOG, FONT_MAP, resolveFontKey } from '../lib/fontCatalog';
-import { cleanIndexLeaders, normalizeTextBlocksLayout } from '../lib/layoutNormalizer';
+import { cleanIndexLeaders } from '../lib/layoutNormalizer';
 import { CroppedIllustration } from './CroppedIllustration';
 import type { FontKey, IllustrationRegion, PageOcrResult, TextBlock } from '../types/ocr';
 
@@ -43,6 +43,7 @@ export interface NormalizedBox {
 
 interface PageInspectorProps {
   page: PageOcrResult;
+  queueBusy: boolean;
   globalFontOverride: FontKey | 'auto';
   onUpdateTextBlock: (pageNumber: number, blockId: string, patch: Partial<TextBlock>) => void;
   onAddTextBlock: (pageNumber: number, block: TextBlock) => void;
@@ -59,6 +60,7 @@ type PointerTool = 'inspect' | 'rect' | 'lasso';
 
 export const PageInspector: React.FC<PageInspectorProps> = ({
   page,
+  queueBusy,
   globalFontOverride,
   onUpdateTextBlock,
   onAddTextBlock,
@@ -85,7 +87,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
 
   // Sync Word editor buffer when switching pages or finishing OCR
   useEffect(() => {
-    const ordered = normalizeTextBlocksLayout(page.textBlocks);
+    const ordered = page.textBlocks;
     setWordDraftText(ordered.map((b) => b.text).join('\n\n'));
     setWordFontKey(resolveFontKey(page.dominantFontFamily));
     setSelectedBlockId(null);
@@ -100,7 +102,14 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   const [drawnBox, setDrawnBox] = useState<NormalizedBox | null>(null);
   const [isReadingCrop, setIsReadingCrop] = useState(false);
 
-  const normalizedBlocks = normalizeTextBlocksLayout(page.textBlocks);
+  const normalizedBlocks = page.textBlocks;
+  const moveBlock = (index: number, direction: -1 | 1) => {
+    const neighbor = index + direction;
+    if (neighbor < 0 || neighbor >= page.textBlocks.length) return;
+    const reordered = [...page.textBlocks];
+    [reordered[index], reordered[neighbor]] = [reordered[neighbor], reordered[index]];
+    onReplacePageBlocks(page.pageNumber, reordered);
+  };
   const selectedBlockIndex = normalizedBlocks.findIndex((b) => b.id === selectedBlockId);
   const selectedBlock = selectedBlockIndex >= 0 ? normalizedBlocks[selectedBlockIndex] : null;
   const nextBlock =
@@ -327,38 +336,29 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      {/* Inspection Toolbar with Touch-Friendly Controls */}
-      <div className="px-4 py-2.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-3 shrink-0">
-        <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-600">
-          <span className="font-semibold text-slate-900 font-mono tabular-nums">
-            Página {String(page.pageNumber).padStart(3, '0')}
-          </span>
-          {page.status === 'done' && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span>{page.detectedLanguage}</span>
-              <span aria-hidden="true">·</span>
-              <span>{FONT_MAP[resolveFontKey(page.dominantFontFamily)].label}</span>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums">
-                {page.textBlocks.length} blocos / {page.illustrations.length} ilustrações
-              </span>
-              {avgConfidence !== null && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums">{avgConfidence}%</span>
-                </>
-              )}
-            </>
-          )}
-          {page.status === 'error' && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="text-red-700 font-medium">Erro na leitura automática</span>
-            </>
-          )}
+      <div className="sticky top-0 z-20 shrink-0 border-b border-slate-200 bg-white px-4 py-2 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="text-sm font-semibold text-slate-900">Página {page.pageNumber}</p>
+            <p className="text-xs text-slate-600">
+              {page.status === 'done' ? `${page.textBlocks.length} blocos${avgConfidence === null ? '' : ` · ${avgConfidence}% de confiança`}`
+                : page.status === 'processing' ? 'Reconhecendo texto…'
+                : page.status === 'error' ? 'Falha na leitura' : 'Aguardando OCR'}
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" disabled={queueBusy} onClick={() => onReprocessPage(page.pageNumber)}
+              className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium disabled:opacity-50">
+              <RefreshCw className="h-3.5 w-3.5" /> {page.status === 'pending' ? 'Ler página' : 'Reprocessar'}
+            </button>
+            <button type="button" disabled={queueBusy} onClick={() => onHeavyReprocessPage(page.pageNumber)}
+              className="inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-blue-700 px-3 text-xs font-medium text-white disabled:opacity-50">
+              <Zap className="h-3.5 w-3.5" /> Leitura detalhada
+            </button>
+          </div>
         </div>
-
+      </div>
+      <div className="shrink-0 border-b border-slate-200 bg-white px-4 py-2">
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           {viewMode === 'split' && page.previewImageUrl && (
             <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
@@ -435,7 +435,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                 viewMode === 'text-blocks' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Blocos
+              Ordem de leitura
             </button>
           </div>
 
@@ -450,26 +450,6 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => onReprocessPage(page.pageNumber)}
-            disabled={page.status === 'processing'}
-            className="min-h-[40px] px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${page.status === 'processing' ? 'animate-spin' : ''}`} />
-            Reprocessar
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onHeavyReprocessPage(page.pageNumber)}
-            disabled={page.status === 'processing'}
-            className="min-h-[40px] px-3 text-xs font-medium text-amber-900 bg-amber-50 border border-amber-300 rounded-lg hover:bg-amber-100 disabled:opacity-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-            title="Reprocessar esta página em 360 DPI com reforço de contraste e modelo máximo"
-          >
-            <Zap className="w-3.5 h-3.5 text-amber-700" />
-            Modo Pesado (360 DPI)
-          </button>
         </div>
       </div>
 
@@ -646,7 +626,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
           <div className="max-w-3xl mx-auto bg-white border border-slate-200 rounded-xl p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between border-b border-slate-100 pb-3 gap-2">
               <h3 className="text-sm font-semibold text-slate-900">
-                Blocos Individuais Editáveis — Página {page.pageNumber}
+                Ordem de leitura — Página {page.pageNumber}
               </h3>
               <button
                 type="button"
@@ -662,19 +642,25 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
               <p className="text-sm text-slate-500 py-8 text-center">
                 {page.status === 'done'
                   ? 'Nenhum bloco de texto detectado nesta página.'
-                  : 'Use o Modo Pesado (360 DPI) ou adicione um bloco manualmente.'}
+                  : 'Use a leitura detalhada ou adicione um bloco manualmente.'}
               </p>
             ) : (
               <div className="space-y-4">
-                {normalizedBlocks.map((block) => {
+                {normalizedBlocks.map((block, index) => {
                   const activeFont = FONT_MAP[resolveFontKey(globalFontOverride !== 'auto' ? globalFontOverride : block.fontKey)];
                   return (
                     <div key={block.id} className="border border-slate-200 rounded-lg p-3.5 space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
                         <span>
-                          {block.role} <span aria-hidden="true">·</span> {activeFont.label}
+                          {index + 1}. {block.role} <span aria-hidden="true">·</span> {activeFont.label}
                         </span>
                         <div className="flex items-center gap-2">
+                          <button type="button" disabled={index === 0 || queueBusy}
+                            aria-label={`Subir bloco ${index + 1}`} onClick={() => moveBlock(index, -1)}
+                            className="h-10 rounded border px-3 disabled:opacity-40">↑</button>
+                          <button type="button" disabled={index === normalizedBlocks.length - 1 || queueBusy}
+                            aria-label={`Descer bloco ${index + 1}`} onClick={() => moveBlock(index, 1)}
+                            className="h-10 rounded border px-3 disabled:opacity-40">↓</button>
                           <select
                             value={block.fontKey}
                             onChange={(e) =>
@@ -783,7 +769,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                       </div>
                     ))}
                     {pointerTool === 'inspect' &&
-                      normalizedBlocks.map((block) => {
+                      normalizedBlocks.map((block, index) => {
                         const isSel = selectedBlockId === block.id;
                         return (
                           <button
@@ -802,7 +788,10 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                                 : 'border-blue-500/45 hover:border-blue-700 hover:bg-blue-500/5'
                             }`}
                             title={block.text.slice(0, 80)}
-                          />
+                            aria-label={`Bloco ${index + 1}: ${block.text.slice(0, 80)}`}
+                          >
+                            <span className="absolute left-0 top-0 rounded-br bg-blue-700 px-1 text-xs text-white">{index + 1}</span>
+                          </button>
                         );
                       })}
                   </div>
@@ -870,7 +859,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                   <div className="w-full h-full flex flex-col items-center justify-center gap-2 p-6 text-center">
                     <RefreshCw className="w-5 h-5 text-blue-700 animate-spin" />
                     <p className="text-xs font-medium text-slate-700">
-                      Extraindo texto, classificando tipografia e isolando desenhos...
+                      Reconhecendo texto no dispositivo…
                     </p>
                   </div>
                 ) : page.status === 'error' ? (
@@ -880,35 +869,10 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                         Leitura automática falhou nesta página
                       </p>
                       <p className="text-xs text-slate-600 leading-relaxed">
-                        {page.errorMessage || 'Página teimosa ou imagem densa. Você pode insistir com 360 DPI e contraste reforçado, ou selecionar áreas manualmente à esquerda.'}
+                        {page.errorMessage || 'Tente a leitura detalhada ou selecione um trecho do scan.'}
                       </p>
                     </div>
-                    <div className="flex flex-col w-full max-w-xs gap-2.5">
-                      <button
-                        type="button"
-                        onClick={() => onHeavyReprocessPage(page.pageNumber)}
-                        className="min-h-[44px] px-4 text-xs font-medium text-white bg-amber-600 rounded-lg hover:bg-amber-700 transition-colors inline-flex items-center justify-center gap-2"
-                      >
-                        <Zap className="w-4 h-4" />
-                        Insistir em 360 DPI (Modo Pesado)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onReprocessPage(page.pageNumber)}
-                        className="min-h-[44px] px-4 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors inline-flex items-center justify-center gap-2"
-                      >
-                        <RefreshCw className="w-4 h-4" />
-                        Tentar Novamente (Padrão)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleAddManualBlock()}
-                        className="min-h-[44px] px-4 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors inline-flex items-center justify-center gap-2"
-                      >
-                        <Plus className="w-4 h-4" />
-                        Adicionar Texto Manual
-                      </button>
-                    </div>
+
                   </div>
                 ) : page.status !== 'done' ? (
                   <div className="w-full h-full flex items-center justify-center p-6 text-xs text-slate-500">
