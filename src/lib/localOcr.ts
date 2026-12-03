@@ -21,19 +21,31 @@ export function recognizePage(
       await engine?.worker.terminate();
       engine = undefined;
       const assets = new URL('ocr/', document.baseURI).href;
-      const worker = await createWorker(langs, OEM.LSTM_ONLY, {
-        workerPath,
-        workerBlobURL: false,
-        corePath: assets,
-        langPath: assets,
-        cacheMethod: 'none',
+      const worker = await new Promise<Worker>((resolve, reject) => {
+        void createWorker(langs, OEM.LSTM_ONLY, {
+          workerPath,
+          workerBlobURL: false,
+          corePath: assets,
+          langPath: assets,
+          cacheMethod: 'none',
+          errorHandler: (error) => reject(new Error(String(error))),
+        }).then(resolve, reject);
       });
       engine = { language: langs, worker };
     }
 
     const { worker } = engine;
     await worker.setParameters({ tessedit_pageseg_mode: crop ? PSM.SPARSE_TEXT : PSM.AUTO });
-    const { data } = await worker.recognize(image, {}, { blocks: true });
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => reject(new Error('A leitura desta página excedeu três minutos.')), 180_000);
+    });
+    const { data } = await Promise.race([worker.recognize(image, {}, { blocks: true }), deadline])
+      .catch(async (error) => {
+        engine = undefined;
+        await worker.terminate();
+        throw error instanceof Error ? error : new Error(String(error));
+      }).finally(() => clearTimeout(timeout));
     const paragraphs = (data.blocks ?? []).flatMap((block) => block.paragraphs);
     const coordinateBox = (box: {x0: number; x1: number; y0: number; y1: number}) => ({
       xmin: 1000 * box.x0 / width,

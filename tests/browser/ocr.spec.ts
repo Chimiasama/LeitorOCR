@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { expect, test } from '@playwright/test';
 import { PDFDocument } from 'pdf-lib';
 
-test('processes a scan without external services, reviews page 12 and exports PDF and text', async ({ page }) => {
+test('processes a scan without external services, reviews page 12 and exports PDF and text', async ({ page }, testInfo) => {
   const externalRequests: string[] = [];
   await page.route('**/*', (route) => {
     const url = new URL(route.request().url());
@@ -40,11 +40,9 @@ test('processes a scan without external services, reviews page 12 and exports PD
     if (number === 12) pdfPage.drawImage(image, { x: 0, y: 0, width: 600, height: 800 });
   }
 
-  await page.locator('input[type=file]').setInputFiles({
-    name: 'livro.pdf',
-    mimeType: 'application/pdf',
-    buffer: Buffer.from(await input.save()),
-  });
+  const filePath = testInfo.outputPath('livro.pdf');
+  await writeFile(filePath, await input.save());
+  await page.locator('input[type=file]').setInputFiles(filePath);
   await page.getByRole('spinbutton', { name: 'Número da página' }).fill('12');
   await page.getByRole('button', { name: 'Ir', exact: true }).click();
   const detailed = page.getByRole('button', { name: 'Leitura detalhada' });
@@ -79,6 +77,12 @@ test('processes a scan without external services, reviews page 12 and exports PD
   await page.getByRole('button', { name: 'Exportar PDF e texto' }).click();
   const revised = (await download(/baixar.*txt/i)).toString();
   expect(revised).toMatch(/SEGUNDO[\s\S]*PRIMEIRO[\s\S]*TERCEIRO/);
+  await page.reload();
+  await page.locator('input[type=file]').setInputFiles(filePath);
+  await expect(page.getByText('Revisão restaurada de 1 páginas neste dispositivo.')).toBeVisible();
+  await page.getByRole('button', { name: 'Exportar PDF e texto' }).click();
+  const restored = (await download(/baixar.*txt/i)).toString();
+  expect(restored).toMatch(/SEGUNDO[\s\S]*PRIMEIRO[\s\S]*TERCEIRO/);
   expect(externalRequests).toEqual([]);
 });
 

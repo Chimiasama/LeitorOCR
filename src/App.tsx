@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { FONT_CATALOG, resolveFontKey } from './lib/fontCatalog';
 import { openLargePdfStream, renderPdfPageForOcr, type StreamedPdfHandle } from './lib/pdfStreamReader';
+import { readProgress, saveProgress } from './lib/ocrProgress';
 import { recognizePage } from './lib/localOcr';
 import { addSearchableLayer } from './lib/preservePdf';
 import { shareExport, usesNativeExports } from './lib/saveExport';
@@ -51,6 +52,8 @@ export default function App() {
   const [pages, setPages] = useState<PageOcrResult[]>([]);
   const [selectedPageNum, setSelectedPageNum] = useState<number>(1);
   const [isOpeningPdf, setIsOpeningPdf] = useState(false);
+  const [progressNotice, setProgressNotice] = useState<string | null>(null);
+  const [documentId, setDocumentId] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
 
   // OCR settings
@@ -76,7 +79,7 @@ export default function App() {
   const [exportProgress, setExportProgress] = useState<{ current: number; total: number } | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [lastExportedFile, setLastExportedFile] = useState<{
-    url: string;
+    url?: string;
     filename: string;
     sizeBytes: number;
   } | null>(null);
@@ -87,6 +90,7 @@ export default function App() {
   const pauseRequestedRef = useRef<boolean>(false);
   const isMountedRef = useRef<boolean>(true);
   const previewOrderRef = useRef<number[]>([]);
+  const checkpointRef = useRef(new Map<number, PageOcrResult>());
   const pendingQueueRef = useRef<number[]>([]);
   const lastExportUrlRef = useRef<string | null>(null);
 
@@ -103,6 +107,7 @@ export default function App() {
 
   const loadPdfFile = useCallback(async (file: File) => {
     setOpenError(null);
+    setProgressNotice(null);
     setQueueError(null);
     setExportError(null);
     setIsOpeningPdf(true);
@@ -126,6 +131,8 @@ export default function App() {
         totalPages: handle.totalPages,
       };
 
+      const id = JSON.stringify([file.name, file.size, file.lastModified, handle.pdfDoc.fingerprints]);
+      const restored = await readProgress(id).catch(() => null);
       const initialPages: PageOcrResult[] = [];
       // Render page 1 immediately for instant visual feedback
       const firstRender = await renderPdfPageForOcr(handle.pdfDoc, 1, 180);
@@ -141,13 +148,18 @@ export default function App() {
           paperTintHex: '#FCFBF7',
           illustrations: [],
           textBlocks: [],
-          previewImageUrl: p === 1 ? firstRender.dataUrl : undefined,
           status: 'pending',
+          ...restored?.get(p),
+          previewImageUrl: p === 1 ? firstRender.dataUrl : undefined,
         });
       }
 
       if (!isMountedRef.current) return;
       setDocMeta(meta);
+      setDocumentId(id);
+      checkpointRef.current = restored ?? new Map();
+      if (!restored) setProgressNotice('O armazenamento local está indisponível. Exporte seu trabalho antes de fechar.');
+      else if (restored.size) setProgressNotice(`Revisão restaurada de ${restored.size} páginas neste dispositivo.`);
       setPages(initialPages);
       setSelectedPageNum(1);
       setOnlyErrors(false);
@@ -167,6 +179,24 @@ export default function App() {
       if (isMountedRef.current) setIsOpeningPdf(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (!documentId) return;
+    const saved = checkpointRef.current;
+    const changed = pages.filter((page) => {
+      if (page.status !== 'done' && page.status !== 'error') return false;
+      const previous = saved.get(page.pageNumber);
+      return !previous || previous.status !== page.status || previous.textBlocks !== page.textBlocks ||
+        previous.illustrations !== page.illustrations || previous.errorMessage !== page.errorMessage;
+    });
+    if (!changed.length) return;
+    for (const page of changed) saved.set(page.pageNumber, { ...page, previewImageUrl: undefined });
+    void saveProgress(documentId, changed).catch(() => {
+      if (checkpointRef.current === saved) {
+        setProgressNotice('Falha ao guardar a revisão. Exporte seu trabalho antes de fechar.');
+      }
+    });
+  }, [documentId, pages]);
 
   const handleLoadSample = useCallback(async () => {
     setIsOpeningPdf(true);
@@ -362,10 +392,10 @@ export default function App() {
     }
     const list: number[] = [];
     for (let p = start; p <= end; p++) {
-      list.push(p);
+      if (pages[p - 1]?.status === 'pending') list.push(p);
     }
     await runPageQueue(list);
-  }, [docMeta, isPaused, rangeEnd, rangeStart, runPageQueue]);
+  }, [docMeta, isPaused, pages, rangeEnd, rangeStart, runPageQueue]);
 
   const handleRetryErrors = useCallback(async () => {
     const errorPageNumbers = pages.filter((p) => p.status === 'error').map((p) => p.pageNumber);
@@ -518,6 +548,7 @@ export default function App() {
   const triggerDownload = async (blob: Blob, filename: string) => {
     if (usesNativeExports()) {
       await shareExport(blob, filename);
+      setLastExportedFile({ filename, sizeBytes: blob.size });
       return;
     }
     if (lastExportUrlRef.current) {
@@ -753,14 +784,14 @@ export default function App() {
                 <div className="text-xs text-emerald-900">
                   <span className="font-semibold">Arquivo gerado:</span> {lastExportedFile.filename} ({formatBytes(lastExportedFile.sizeBytes)})
                 </div>
-                <a
+                {lastExportedFile.url && <a
                   href={lastExportedFile.url}
                   download={lastExportedFile.filename}
                   className="min-h-[40px] px-4 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 inline-flex items-center gap-2"
                 >
                   <Download className="w-4 h-4" />
                   Baixar Arquivo Agora
-                </a>
+                </a>}
               </div>
             )}
 
@@ -976,12 +1007,12 @@ export default function App() {
                   {!isRunning ? (
                     <button
                       type="button"
-                      disabled={pages.some((page) => page.status === 'processing')}
+                      disabled={pages.some((page) => page.status === 'processing') || !pages.some((page) => page.status === 'pending')}
                       onClick={() => void handleStartOcr()}
                       className="w-full h-10 px-4 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors inline-flex items-center justify-center gap-2"
                     >
                       <Play className="w-3.5 h-3.5" />
-                      {isPaused ? 'Retomar OCR' : 'Executar OCR no Intervalo'}
+                      {isPaused ? 'Retomar OCR' : 'Processar páginas pendentes'}
                     </button>
                   ) : (
                     <button
@@ -1014,7 +1045,7 @@ export default function App() {
                         </div>
                       )}
 
-                      {lastExportedFile && !isExporting && (
+                      {lastExportedFile?.url && !isExporting && (
                         <a
                           href={lastExportedFile.url}
                           download={lastExportedFile.filename}
@@ -1039,6 +1070,7 @@ export default function App() {
                 </button>
               )}
 
+              {progressNotice && <p role="status" className="text-xs text-slate-600">{progressNotice}</p>}
               {queueError && (
                 <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
