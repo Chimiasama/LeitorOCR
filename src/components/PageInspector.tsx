@@ -32,7 +32,7 @@ import {
 import { FONT_CATALOG, FONT_MAP, resolveFontKey } from '../lib/fontCatalog';
 import { cleanIndexLeaders } from '../lib/layoutNormalizer';
 import { CroppedIllustration } from './CroppedIllustration';
-import type { FontKey, IllustrationRegion, NormalizedBox, PageOcrResult, TextBlock } from '../types/ocr';
+import type { FontKey, IllustrationRegion, NormalizedBox, OcrSelection, PageOcrResult, TextBlock } from '../types/ocr';
 
 interface PageInspectorProps {
   page: PageOcrResult;
@@ -44,7 +44,11 @@ interface PageInspectorProps {
   onReplacePageBlocks: (pageNumber: number, blocks: TextBlock[]) => void;
   onAddIllustration: (pageNumber: number, ill: IllustrationRegion) => void;
   onDeleteIllustration: (pageNumber: number, illId: string) => void;
-  onOcrCropRegion: (pageNumber: number, box: NormalizedBox) => Promise<void>;
+  onOcrCropRegions: (pageNumber: number, selections: OcrSelection[]) => Promise<{
+    added: number;
+    duplicates: number;
+    failed: { selection: OcrSelection; message: string }[];
+  }>;
   onReprocessPage: (pageNumber: number) => void;
   onHeavyReprocessPage: (pageNumber: number) => void;
 }
@@ -61,7 +65,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   onReplacePageBlocks,
   onAddIllustration,
   onDeleteIllustration,
-  onOcrCropRegion,
+  onOcrCropRegions,
   onReprocessPage,
   onHeavyReprocessPage,
 }) => {
@@ -92,6 +96,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   const [isDrawing, setIsDrawing] = useState(false);
   const [startPt, setStartPt] = useState<{ x: number; y: number } | null>(null);
   const [lassoPoints, setLassoPoints] = useState<Array<{ x: number; y: number }>>([]);
+  const [selections, setSelections] = useState<OcrSelection[]>([]);
   const [drawnBox, setDrawnBox] = useState<NormalizedBox | null>(null);
   const [cropNotice, setCropNotice] = useState<{ message: string; error: boolean } | null>(null);
   const [isReadingCrop, setIsReadingCrop] = useState(false);
@@ -131,7 +136,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (pointerTool === 'inspect' || !page.previewImageUrl) return;
+    if (!e.isPrimary || pointerTool === 'inspect' || !page.previewImageUrl || queueBusy || isReadingCrop || isDrawing) return;
     const pt = getNormalizedPoint(e);
     if (!pt) return;
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -146,7 +151,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isDrawing || !startPt) return;
+    if (!e.isPrimary || !isDrawing || !startPt) return;
     const pt = getNormalizedPoint(e);
     if (!pt) return;
 
@@ -182,7 +187,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!isDrawing) return;
+    if (!e.isPrimary || !isDrawing) return;
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
@@ -190,41 +195,53 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
     }
     setIsDrawing(false);
     setStartPt(null);
-    if (drawnBox && (drawnBox.xmax - drawnBox.xmin < 12 || drawnBox.ymax - drawnBox.ymin < 10)) {
-      setDrawnBox(null);
-      setLassoPoints([]);
+    if (e.type !== 'pointercancel' && drawnBox && drawnBox.xmax - drawnBox.xmin >= 12 &&
+        drawnBox.ymax - drawnBox.ymin >= 10 && (pointerTool !== 'lasso' || lassoPoints.length >= 3)) {
+      setSelections((previous) => [...previous, {
+        box: drawnBox,
+        polygon: pointerTool === 'lasso' ? lassoPoints : undefined,
+      }]);
+      setCropNotice(null);
     }
+    setDrawnBox(null);
+    setLassoPoints([]);
   };
 
   const clearSelection = () => {
+    setSelections([]);
     setDrawnBox(null);
     setLassoPoints([]);
     setCropNotice(null);
   };
 
   const handleRunCropOcr = async () => {
-    if (!drawnBox || queueBusy || isReadingCrop) return;
+    if (!selections.length || queueBusy || isReadingCrop) return;
     setCropNotice(null);
     setIsReadingCrop(true);
     try {
-      await onOcrCropRegion(page.pageNumber, drawnBox);
-      clearSelection();
-      setPointerTool('inspect');
-      setCropNotice({ message: 'Trecho adicionado ao texto da página.', error: false });
+      const { added, duplicates, failed } = await onOcrCropRegions(page.pageNumber, selections);
+      setSelections(failed.map(({ selection }) => selection));
+      if (!failed.length) setPointerTool('inspect');
+      const messages = [
+        added === 1 ? 'Trecho adicionado ao texto da página.' : added > 1 ? `${added} trechos adicionados ao texto da página.` : '',
+        duplicates ? (duplicates === 1 ? 'Um trecho já estava no texto.' : `${duplicates} trechos já estavam no texto.`) : '',
+        failed.length === 1 ? failed[0].message : failed.length > 1 ? `${failed.length} trechos ficaram marcados para tentar novamente.` : '',
+      ];
+      setCropNotice({ message: messages.filter(Boolean).join(' '), error: failed.length > 0 });
     } catch (error) {
-      setCropNotice({ message: error instanceof Error ? error.message : 'Falha ao ler o trecho.', error: true });
+      setCropNotice({ message: error instanceof Error ? error.message : 'Falha ao ler os trechos.', error: true });
     } finally {
       setIsReadingCrop(false);
     }
   };
 
   const handleMarkAsIllustration = () => {
-    if (!drawnBox) return;
+    if (selections.length !== 1) return;
     const ill: IllustrationRegion = {
       id: `ill-manual-${Date.now()}`,
       label: 'Desenho selecionado',
       kind: 'drawing',
-      ...drawnBox,
+      ...selections[0].box,
     };
     onAddIllustration(page.pageNumber, ill);
     clearSelection();
@@ -347,9 +364,9 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
           </div>
           <div className="flex flex-wrap gap-2">
             <button type="button" disabled={queueBusy || !page.previewImageUrl}
-              onClick={() => { setViewMode('split'); setPointerTool('rect'); clearSelection(); }}
+              onClick={() => { setViewMode('split'); setPointerTool(pointerTool === 'inspect' || viewMode !== 'split' ? 'rect' : 'inspect'); }}
               className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium disabled:opacity-50">
-              <ScanText className="h-3.5 w-3.5" /> Recuperar trecho
+              <ScanText className="h-3.5 w-3.5" /> {viewMode === 'split' && pointerTool !== 'inspect' ? 'Mover página' : 'Recuperar trecho'}
             </button>
             <button type="button" disabled={queueBusy} onClick={() => onReprocessPage(page.pageNumber)}
               className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium disabled:opacity-50">
@@ -371,7 +388,6 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                 type="button"
                 onClick={() => {
                   setPointerTool('inspect');
-                  clearSelection();
                 }}
                 className={`min-h-[38px] px-3 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                   pointerTool === 'inspect' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -384,7 +400,6 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                 type="button"
                 onClick={() => {
                   setPointerTool('rect');
-                  clearSelection();
                 }}
                 className={`min-h-[38px] px-3 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                   pointerTool === 'rect' ? 'bg-blue-700 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -397,7 +412,6 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                 type="button"
                 onClick={() => {
                   setPointerTool('lasso');
-                  clearSelection();
                 }}
                 className={`min-h-[38px] px-3 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                   pointerTool === 'lasso' ? 'bg-blue-700 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -459,29 +473,28 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
       </div>
 
       {/* Touch Action Bar when user selects a region by rectangle or lasso */}
-      {pointerTool !== 'inspect' && (
+      {viewMode === 'split' && (pointerTool !== 'inspect' || selections.length > 0) && (
         <div className="px-4 py-2.5 bg-blue-50 border-b border-blue-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <p className="text-xs text-blue-900 font-medium">
-            {drawnBox && !isDrawing
-              ? 'Área selecionada na digitalização original. Escolha o ajuste:'
-              : pointerTool === 'lasso'
-                ? 'Arraste o dedo ou mouse circulando a palavra ou desenho que deseja corrigir na página à esquerda.'
-                : 'Desenhe uma caixa ao redor das linhas que faltam na digitalização.'}
+            {selections.length ? `${selections.length} ${selections.length === 1 ? 'trecho marcado' : 'trechos marcados'}`
+              : 'Marque cada trecho separadamente com caixa ou laço.'}
           </p>
 
-          {drawnBox && !isDrawing && (
+          {selections.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={queueBusy || isReadingCrop}
+                disabled={queueBusy || isReadingCrop || isDrawing}
                 onClick={() => void handleRunCropOcr()}
                 className="min-h-[44px] px-4 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60 transition-colors inline-flex items-center gap-2 whitespace-nowrap"
               >
                 {isReadingCrop ? <Loader2 className="w-4 h-4 animate-spin" /> : <ScanText className="w-4 h-4" />}
-                Ler só este trecho
+                {selections.length === 1 ? 'Ler só este trecho' : `Ler ${selections.length} trechos marcados`}
               </button>
+              {selections.length === 1 && <>
               <button
                 type="button"
+                disabled={queueBusy || isReadingCrop || isDrawing}
                 onClick={handleMarkAsIllustration}
                 className="min-h-[44px] px-4 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors inline-flex items-center gap-2 whitespace-nowrap"
               >
@@ -490,18 +503,26 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => handleAddManualBlock(drawnBox)}
+                disabled={queueBusy || isReadingCrop || isDrawing}
+                onClick={() => handleAddManualBlock(selections[0].box)}
                 className="min-h-[44px] px-4 text-xs font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors inline-flex items-center gap-2 whitespace-nowrap"
               >
                 <Plus className="w-4 h-4" />
                 Digitar Texto Manual
               </button>
+              </>}
+              <button type="button" disabled={queueBusy || isReadingCrop || isDrawing}
+                onClick={() => setSelections((previous) => previous.slice(0, -1))}
+                className="min-h-11 px-3 text-xs font-medium text-slate-700">
+                Remover última marcação
+              </button>
               <button
                 type="button"
+                disabled={queueBusy || isReadingCrop || isDrawing}
                 onClick={clearSelection}
                 className="min-h-[44px] px-3 text-xs font-medium text-slate-600 hover:text-slate-900"
               >
-                Cancelar
+                Limpar marcações
               </button>
             </div>
           )}
@@ -802,12 +823,18 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                   </div>
                 )}
 
-                {(lassoPoints.length > 1 || drawnBox) && (
+                {(selections.length > 0 || lassoPoints.length > 1 || drawnBox) && (
                   <svg
                     viewBox="0 0 1000 1000"
                     preserveAspectRatio="none"
                     className="absolute inset-0 w-full h-full pointer-events-none"
                   >
+                    {selections.map(({ box, polygon }, index) => (
+                      <g key={index} fill="rgba(29, 78, 216, 0.15)" stroke="#1D4ED8" strokeWidth="4">
+                        {polygon ? <polygon points={polygon.map(({ x, y }) => `${x},${y}`).join(' ')} />
+                          : <rect x={box.xmin} y={box.ymin} width={box.xmax - box.xmin} height={box.ymax - box.ymin} />}
+                      </g>
+                    ))}
                     {lassoPoints.length > 1 && (
                       <polyline
                         fill="rgba(29, 78, 216, 0.08)"

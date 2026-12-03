@@ -1,4 +1,4 @@
-import type { NormalizedBox } from '../types/ocr';
+import type { NormalizedBox, OcrSelection } from '../types/ocr';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
@@ -81,6 +81,10 @@ export async function openLargePdfStream(file: File): Promise<StreamedPdfHandle>
   }
 }
 
+export function ocrPixelLimit(dpi: number, enhanced: boolean): number {
+  return enhanced ? 3800 : dpi <= 220 ? 1850 : 2300;
+}
+
 export interface RenderedPageBitmap {
   dataUrl: string;
   mimeType: 'image/jpeg' | 'image/png';
@@ -120,6 +124,7 @@ export async function renderPdfPageForOcr(
   targetDpi = 200,
   heavyEnhance = false,
   region?: NormalizedBox,
+  polygon?: OcrSelection['polygon'],
 ): Promise<RenderedPageBitmap> {
   const page = await pdfDoc.getPage(pageNumber);
   const baseViewport = page.getViewport({ scale: 1 });
@@ -128,7 +133,7 @@ export async function renderPdfPageForOcr(
 
   const effectiveDpi = heavyEnhance ? Math.max(targetDpi, 360) : targetDpi;
   const desiredScale = effectiveDpi / 72;
-  const capPx = heavyEnhance ? 3800 : targetDpi <= 220 ? 1850 : 2300;
+  const capPx = ocrPixelLimit(targetDpi, heavyEnhance);
   const maxDimension = Math.max(widthPt, heightPt) * desiredScale;
   const clampedScale = maxDimension > capPx ? capPx / Math.max(widthPt, heightPt) : desiredScale;
 
@@ -150,6 +155,18 @@ export async function renderPdfPageForOcr(
   try {
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    if (polygon && polygon.length > 2) {
+      ctx.beginPath();
+      for (const [index, point] of polygon.entries()) {
+        const px = point.x * viewport.width / 1000 - x;
+        const py = point.y * viewport.height / 1000 - y;
+        if (index === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.clip('evenodd');
+    }
 
     await page.render({
       canvasContext: ctx,

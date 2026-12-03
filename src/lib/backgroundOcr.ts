@@ -1,5 +1,6 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import type { FontKey, LanguageMode, PageOcrResult, TextBlock } from '../types/ocr';
+import { ocrPixelLimit } from './pdfStreamReader';
 import { readingOrder } from './readingOrder';
 
 interface Job {
@@ -10,6 +11,8 @@ interface Job {
   font: FontKey;
   dpi: number;
   enhance: boolean;
+  pixelLimit: number;
+  copyMs: number;
 }
 
 interface NativePage {
@@ -19,6 +22,7 @@ interface NativePage {
   width: number;
   height: number;
   hocr?: string;
+  elapsedMs?: number;
   blank?: boolean;
   error?: string;
 }
@@ -30,6 +34,7 @@ export interface BackgroundStatus {
   font: FontKey;
   running: boolean;
   total: number;
+  copyMs?: number;
   results: NativePage[];
   error?: string;
 }
@@ -47,6 +52,7 @@ export async function startBackgroundOcr(
   documentId: string, file: File, pages: number[], language: LanguageMode, font: FontKey,
   dpi: number, enhance: boolean,
 ) {
+  const started = performance.now();
   const chunkSize = 256 * 1024;
   for (let offset = 0; offset < file.size; offset += chunkSize) {
     const data = await new Promise<string>((resolve, reject) => {
@@ -59,6 +65,7 @@ export async function startBackgroundOcr(
   }
   await backgroundOcr.start({ job: {
     documentId, pages, font, dpi, enhance, runId: crypto.randomUUID(),
+    pixelLimit: ocrPixelLimit(dpi, enhance), copyMs: Math.round(performance.now() - started),
     language: language === 'pt-BR' ? 'por' : language === 'en' ? 'eng' : 'por+eng',
   } });
 }

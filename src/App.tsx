@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { FONT_CATALOG, resolveFontKey } from './lib/fontCatalog';
 import { openLargePdfStream, renderPdfPageForOcr, type StreamedPdfHandle } from './lib/pdfStreamReader';
-import { matchSavedBook, readProgress, rememberBook, saveProgress } from './lib/ocrProgress';
+import { matchSavedBook, readProgress, readProgressPages, rememberBook, saveProgress } from './lib/ocrProgress';
 import { backgroundAvailable, backgroundOcr, pageFromBackground, startBackgroundOcr, type BackgroundStatus } from './lib/backgroundOcr';
 import { SavedBooks } from './components/SavedBooks';
 import { recognizePage } from './lib/localOcr';
@@ -36,6 +36,7 @@ import type {
   IllustrationRegion,
   LanguageMode,
   NormalizedBox,
+  OcrSelection,
   PageOcrResult,
   PdfDocumentMeta,
   PrecisionMode,
@@ -64,7 +65,8 @@ export default function App() {
   const currentDocument = useRef<string | null>(null);
   const [libraryRevision, setLibraryRevision] = useState(0);
   const [nativeJob, setNativeJob] = useState<{ job: BackgroundStatus; completed: number }>();
-  const nativeCursor = useRef({ runId: '', offset: 0 });
+  const nativeCursor = useRef({ runId: '', offset: 0, elapsedMs: 0, timedPages: 0 });
+  const [nativeTiming, setNativeTiming] = useState<{ documentId: string; copyMs?: number; pageMs?: number }>();
   const [documentId, setDocumentId] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
 
@@ -226,28 +228,37 @@ export default function App() {
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     const check = async () => {
+      let delay = 1200;
       try {
         let job = await backgroundOcr.status({ after: nativeCursor.current.offset });
         if (!active) return;
         if (!job.documentId) {
-          nativeCursor.current = { runId: '', offset: 0 };
+          nativeCursor.current = { runId: '', offset: 0, elapsedMs: 0, timedPages: 0 };
           setNativeJob(undefined);
           return;
         }
         if (job.runId !== nativeCursor.current.runId) {
-          nativeCursor.current = { runId: job.runId, offset: 0 };
-          job = await backgroundOcr.status({ after: 0 });
+          const hadOffset = nativeCursor.current.offset > 0;
+          nativeCursor.current = { runId: job.runId, offset: 0, elapsedMs: 0, timedPages: 0 };
+          if (hadOffset) job = await backgroundOcr.status({ after: 0 });
         }
         const id = job.documentId;
         if (!active || !id) return;
         if (job.results.length) {
-          const stored = await readProgress(id);
-          const imported = job.results.map((page) => pageFromBackground(page, job))
-            .filter((page) => stored.get(page.pageNumber)?.nativeRunId !== job.runId)
+          const stored = await readProgressPages(id, job.results.map((page) => page.pageNumber));
+          const imported = job.results.filter((page) => stored.get(page.pageNumber)?.nativeRunId !== job.runId)
+            .map((page) => pageFromBackground(page, job))
             .map((page) => ({ ...page, illustrations: stored.get(page.pageNumber)?.illustrations ?? [] }));
           await saveProgress(id, imported);
           if (!active) return;
           nativeCursor.current.offset += job.results.length;
+          for (const result of job.results) {
+            if (typeof result.elapsedMs === 'number') {
+              nativeCursor.current.elapsedMs += result.elapsedMs;
+              nativeCursor.current.timedPages++;
+            }
+          }
+          if (job.results.length >= 12) delay = 0;
           if (imported.length) {
             setLibraryRevision((value) => value + 1);
             if (currentDocument.current === id) {
@@ -262,7 +273,13 @@ export default function App() {
             }
           }
         }
-        const completed = nativeCursor.current.offset;
+        const { offset: completed, elapsedMs, timedPages } = nativeCursor.current;
+        if (job.results.length || job.copyMs !== undefined) {
+          const pageMs = timedPages ? elapsedMs / timedPages : undefined;
+          setNativeTiming((previous) => previous?.documentId === id &&
+            previous.copyMs === job.copyMs && previous.pageMs === pageMs
+            ? previous : { documentId: id, copyMs: job.copyMs, pageMs });
+        }
         if (!job.running && completed === job.total) {
           await backgroundOcr.clear({ documentId: id });
           setNativeJob(undefined);
@@ -275,7 +292,7 @@ export default function App() {
       } catch (error) {
         if (active) setQueueError(error instanceof Error ? error.message : 'Falha ao recuperar o OCR em segundo plano.');
       } finally {
-        if (active) timer = setTimeout(() => void check(), 1200);
+        if (active) timer = setTimeout(() => void check(), delay);
       }
     };
     void check();
@@ -471,6 +488,7 @@ export default function App() {
           } else if (current.documentId) {
             throw new Error('Há outro trabalho Android salvo. Consulte Meus livros.');
           } else {
+            setNativeTiming(undefined);
             const enhance = precisionMode === 'heavy' || precisionMode === 'balanced';
             await startBackgroundOcr(documentId, sourceFileRef.current, pageNumbers, languageMode,
               resolveFontKey(fontHint), enhance ? 360 : precisionMode === 'maximum' ? Math.max(260, targetDpi) : targetDpi, enhance);
@@ -618,31 +636,50 @@ export default function App() {
     );
   };
 
-  const handleOcrCropRegion = useCallback(
-    async (pageNumber: number, box: NormalizedBox) => {
+  const handleOcrCropRegions = useCallback(
+    async (pageNumber: number, selections: OcrSelection[]) => {
       const handle = pdfHandleRef.current;
       const targetPage = pages.find((page) => page.pageNumber === pageNumber);
-      if (!handle || !targetPage) throw new Error('Abra a página antes de ler o trecho.');
+      if (!handle || !targetPage) throw new Error('Abra a página antes de ler os trechos.');
       setIsReadingRegion(true);
       try {
-        const rendered = await renderPdfPageForOcr(handle.pdfDoc, pageNumber, 360, true, box);
-        const heightPt = rendered.heightPt * (box.ymax - box.ymin) / 1000;
-        const read = (segmentation: 'paragraph' | 'sparse') => recognizePage(
-          rendered.dataUrl, languageMode, rendered.pixelWidth, rendered.pixelHeight,
-          heightPt, resolveFontKey(fontHint), segmentation,
-        );
-        let blocks = await read('paragraph');
-        if (!blocks.length) blocks = await read('sparse');
-        if (!blocks.length) throw new Error('Nenhum texto encontrado. Ajuste a seleção ou digite o trecho manualmente.');
-        const textBlocks = mergeOcrRegion(targetPage.textBlocks, blocks, box, `recorte-${crypto.randomUUID()}`);
-        if (textBlocks.length === targetPage.textBlocks.length) {
-          throw new Error('Esse texto já foi reconhecido. Selecione as linhas que faltam.');
+        const recovered: { box: NormalizedBox; blocks: TextBlock[]; id: string }[] = [];
+        const failed: { selection: OcrSelection; message: string }[] = [];
+        let duplicates = 0;
+        let textBlocks = targetPage.textBlocks;
+        for (const selection of selections) {
+          const { box, polygon } = selection;
+          try {
+            const rendered = await renderPdfPageForOcr(handle.pdfDoc, pageNumber, 360, true, box, polygon);
+            const heightPt = rendered.heightPt * (box.ymax - box.ymin) / 1000;
+            const read = (segmentation: 'paragraph' | 'sparse') => recognizePage(
+              rendered.dataUrl, languageMode, rendered.pixelWidth, rendered.pixelHeight,
+              heightPt, resolveFontKey(fontHint), segmentation,
+            );
+            let blocks = await read('paragraph');
+            if (!blocks.length) blocks = await read('sparse');
+            if (!blocks.length) throw new Error('Nenhum texto encontrado. Ajuste a seleção ou digite o trecho manualmente.');
+            const id = `recorte-${crypto.randomUUID()}`;
+            const merged = mergeOcrRegion(textBlocks, blocks, box, id);
+            if (merged.length === textBlocks.length) {
+              duplicates++;
+              continue;
+            }
+            recovered.push({ box, blocks, id });
+            textBlocks = merged;
+          } catch (error) {
+            failed.push({ selection, message: error instanceof Error ? error.message : 'Falha ao ler o trecho.' });
+          }
         }
-        if (pdfHandleRef.current !== handle) return;
-        setPages((previous) => previous.map((page) => page.pageNumber === pageNumber ? {
-          ...page, textBlocks, status: 'done', errorMessage: undefined,
-          detectedLanguage: languageMode === 'auto' ? 'Português + inglês' : languageMode,
-        } : page));
+        if (pdfHandleRef.current === handle && recovered.length) {
+          setPages((previous) => previous.map((page) => page.pageNumber === pageNumber ? {
+            ...page,
+            textBlocks: recovered.reduce((blocks, entry) => mergeOcrRegion(blocks, entry.blocks, entry.box, entry.id), page.textBlocks),
+            status: 'done', errorMessage: undefined,
+            detectedLanguage: languageMode === 'auto' ? 'Português + inglês' : languageMode,
+          } : page));
+        }
+        return { added: recovered.length, duplicates, failed };
       } finally {
         setIsReadingRegion(false);
       }
@@ -738,6 +775,10 @@ export default function App() {
     if (window.matchMedia('(max-width: 1023px)').matches) inspectorRef.current?.scrollIntoView();
   };
   const busy = isReadingRegion || isOpeningPdf || isExporting || isRunning || pages.some((page) => page.status === 'processing');
+  const timingLabel = nativeTiming && [
+    nativeTiming.copyMs !== undefined ? `Cópia inicial: ${(nativeTiming.copyMs / 1000).toFixed(1)} s` : null,
+    nativeTiming.pageMs !== undefined ? `Média de processamento: ${(nativeTiming.pageMs / 1000).toFixed(1)} s por página` : null,
+  ].filter(Boolean).join(' · ');
   const activePage = pages.find((p) => p.pageNumber === selectedPageNum) ?? null;
 
   return (
@@ -999,6 +1040,7 @@ export default function App() {
               {(queueError || nativeJob.job.error) && <p role="alert">{nativeJob.job.error || queueError}</p>}
             </div>
           )}
+          {timingLabel && <p className="mx-auto max-w-3xl px-4 pt-3 text-xs text-slate-600">{timingLabel}</p>}
           <SavedBooks busy={busy || !!nativeJob?.job.running} revision={libraryRevision}
             onOpen={() => fileInputRef.current?.click()} onDownload={triggerDownload} onForget={forgetSavedBook} />
         </main>
@@ -1208,6 +1250,9 @@ export default function App() {
                 </button>
               )}
 
+              {timingLabel && nativeTiming?.documentId === documentId && (
+                <p className="text-xs text-slate-600">{timingLabel}</p>
+              )}
               {progressNotice && <p role="status" className="text-xs text-slate-600">{progressNotice}</p>}
               {queueError && (
                 <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800 flex items-start gap-2">
@@ -1375,7 +1420,7 @@ export default function App() {
                 onReplacePageBlocks={handleReplacePageBlocks}
                 onAddIllustration={handleAddIllustration}
                 onDeleteIllustration={handleDeleteIllustration}
-                onOcrCropRegion={handleOcrCropRegion}
+                onOcrCropRegions={handleOcrCropRegions}
                 onReprocessPage={(pNum) => void processSinglePage(pNum)}
                 onHeavyReprocessPage={(pNum) => void processSinglePage(pNum, { heavy: true })}
               />

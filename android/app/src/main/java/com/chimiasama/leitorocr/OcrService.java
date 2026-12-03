@@ -13,6 +13,7 @@ import android.graphics.pdf.PdfRenderer;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.AtomicFile;
 import androidx.core.app.NotificationCompat;
 import com.googlecode.tesseract.android.TessBaseAPI;
@@ -102,11 +103,19 @@ public class OcrService extends Service {
             new AtomicFile(failure).delete();
             JSONObject job = read(new File(directory, "job.json"));
             JSONArray pages = job.getJSONArray("pages");
+            int dpi = job.optInt("dpi", 200);
+            boolean enhance = job.optBoolean("enhance");
+            // Jobs saved by previous APKs have no explicit pixel limit.
+            int pixelLimit = job.optInt("pixelLimit", enhance ? 3800 : dpi <= 220 ? 1850 : 2300);
             File models = new File(getFilesDir(), "ocr-models-v1");
-            prepareModel(models, "por");
-            prepareModel(models, "eng");
-            tess = new TessBaseAPI();
             String language = job.getString("language");
+            for (String model : language.split("\\+")) {
+                if (!model.equals("por") && !model.equals("eng")) {
+                    throw new java.io.IOException("Idioma de OCR inválido.");
+                }
+                prepareModel(models, model);
+            }
+            tess = new TessBaseAPI();
             if (!tess.init(models.getAbsolutePath(), language, TessBaseAPI.OEM_LSTM_ONLY)) {
                 throw new java.io.IOException("Não foi possível carregar o modelo de OCR.");
             }
@@ -121,16 +130,17 @@ public class OcrService extends Service {
                     getSystemService(NotificationManager.class).notify(NOTIFICATION,
                         notification("Lendo página " + number, index, pages.length()));
                     JSONObject output;
+                    long started = SystemClock.elapsedRealtime();
                     wake.acquire(180_000L);
                     try (PdfRenderer.Page page = pdf.openPage(number - 1)) {
-                        output = recognize(page, tess, number, job.optInt("dpi", 200), job.optBoolean("enhance"));
+                        output = recognize(page, tess, number, dpi, pixelLimit, enhance);
                     } catch (Exception error) {
                         output = new JSONObject().put("pageNumber", number)
                             .put("error", error.getMessage() == null ? "Falha na leitura da página." : error.getMessage());
                     } finally {
                         if (wake.isHeld()) wake.release();
                     }
-                    write(result, output);
+                    write(result, output.put("elapsedMs", SystemClock.elapsedRealtime() - started));
                 }
             }
         } catch (Exception error) {
@@ -168,9 +178,21 @@ public class OcrService extends Service {
         }
     }
 
-    private JSONObject recognize(PdfRenderer.Page page, TessBaseAPI tess, int number, int dpi, boolean enhance) throws Exception {
+    private boolean isWhitePage(Bitmap bitmap) {
+        int width = bitmap.getWidth();
+        int[] row = new int[width];
+        for (int y = 0; y < bitmap.getHeight(); y++) {
+            bitmap.getPixels(row, 0, width, 0, y, width, 1);
+            for (int pixel : row) {
+                if (Color.red(pixel) < 245 || Color.green(pixel) < 245 || Color.blue(pixel) < 245) return false;
+            }
+        }
+        return true;
+    }
+
+    private JSONObject recognize(PdfRenderer.Page page, TessBaseAPI tess, int number, int dpi, int pixelLimit, boolean enhance) throws Exception {
         int longest = Math.max(page.getWidth(), page.getHeight());
-        float scale = Math.min(dpi / 72f, 3800f / longest);
+        float scale = Math.min(dpi / 72f, (float) pixelLimit / longest);
         int width = Math.max(1, Math.round(page.getWidth() * scale));
         int height = Math.max(1, Math.round(page.getHeight() * scale));
         Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
@@ -184,6 +206,10 @@ public class OcrService extends Service {
                     if ((Color.red(pixel) + Color.green(pixel) + Color.blue(pixel)) / 3 < 215) dark++;
                 }
             }
+            boolean blank = dark < 7;
+            JSONObject result = new JSONObject().put("pageNumber", number).put("widthPt", page.getWidth())
+                .put("heightPt", page.getHeight()).put("width", width).put("height", height).put("blank", blank);
+            if (!enhance && dark == 0 && isWhitePage(bitmap)) return result;
             if (enhance) {
                 int[] row = new int[width];
                 for (int y = 0; y < height; y++) {
@@ -199,9 +225,7 @@ public class OcrService extends Service {
             tess.setImage(bitmap);
             tess.setVariable("user_defined_dpi", Integer.toString(Math.max(70, Math.round(scale * 72))));
             String hocr = tess.getHOCRText(0);
-            return new JSONObject().put("pageNumber", number).put("widthPt", page.getWidth())
-                .put("heightPt", page.getHeight()).put("width", width).put("height", height)
-                .put("blank", dark < 7).put("hocr", hocr == null ? "" : hocr);
+            return result.put("hocr", hocr == null ? "" : hocr);
         } finally {
             tess.clear();
             bitmap.recycle();

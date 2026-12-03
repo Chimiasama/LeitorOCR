@@ -30,6 +30,24 @@ export async function readProgress(documentId: string): Promise<Map<number, Page
   });
 }
 
+export async function readProgressPages(documentId: string, pageNumbers: number[]): Promise<Map<number, PageOcrResult>> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('pages');
+    const store = tx.objectStore('pages');
+    const pages = new Map<number, PageOcrResult>();
+    for (const number of pageNumbers) {
+      const request = store.get([documentId, number]);
+      request.onsuccess = () => {
+        const checkpoint: Checkpoint | undefined = request.result;
+        if (checkpoint) pages.set(number, checkpoint.page);
+      };
+    }
+    tx.oncomplete = () => resolve(pages);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
 export async function saveProgress(documentId: string, pages: PageOcrResult[]) {
   if (!pages.length) return;
   const db = await openDatabase();

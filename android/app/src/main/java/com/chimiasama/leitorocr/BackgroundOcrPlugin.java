@@ -106,6 +106,7 @@ public class BackgroundOcrPlugin extends Plugin {
             response.put("language", config.getString("language"));
             response.put("font", config.getString("font"));
             response.put("total", queue.length());
+            if (config.has("copyMs")) response.put("copyMs", config.getLong("copyMs"));
             response.put("running", OcrService.running);
             response.put("results", results);
             File failure = new File(folder, "failure.json");

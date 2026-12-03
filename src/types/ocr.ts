@@ -47,6 +47,11 @@ export interface TextBlock {
 
 export interface NormalizedBox { xmin: number; xmax: number; ymin: number; ymax: number }
 
+export interface OcrSelection {
+  box: NormalizedBox;
+  polygon?: ReadonlyArray<{ x: number; y: number }>;
+}
+
 export interface PageOcrResult {
   pageNumber: number;
   widthPt: number;

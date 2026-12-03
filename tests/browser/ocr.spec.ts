@@ -122,6 +122,8 @@ test('retries an image from the list and recovers missing lines without duplicat
     ctx.fillText('PRIMEIRA linha do parágrafo.', 100, 290);
     ctx.fillText('SEGUNDA linha do parágrafo.', 100, 355);
     ctx.fillText('TERCEIRA linha já reconhecida.', 100, 420);
+    ctx.fillText('INTERVALO fora das marcas.', 100, 535);
+    ctx.fillText('QUARTA linha muito abaixo.', 100, 690);
     return [illustration, canvas.toDataURL()];
   });
   const pdf = await PDFDocument.create();
@@ -146,26 +148,47 @@ test('retries an image from the list and recovers missing lines without duplicat
   await page.getByLabel('Só erros').uncheck();
   await page.getByRole('button', { name: 'Pág. 002' }).click();
 
-  async function readRegion(top: number, bottom: number) {
-    await page.getByRole('button', { name: 'Recuperar trecho' }).click();
+  async function markRegion(top: number, bottom: number, lasso = false) {
+    if (lasso) await page.getByRole('button', { name: 'Circular Área' }).click();
     const scan = page.getByAltText('Página digitalizada 2');
     await scan.scrollIntoViewIfNeeded();
     const bounds = (await scan.boundingBox())!;
-    await page.mouse.move(bounds.x + bounds.width * 0.07, bounds.y + bounds.height * top);
+    const left = bounds.x + bounds.width * 0.07;
+    const right = bounds.x + bounds.width * 0.94;
+    const y1 = bounds.y + bounds.height * top;
+    const y2 = bounds.y + bounds.height * bottom;
+    await page.mouse.move(left, y1);
     await page.mouse.down();
-    await page.mouse.move(bounds.x + bounds.width * 0.94, bounds.y + bounds.height * bottom, { steps: 5 });
+    if (lasso) {
+      await page.mouse.move(right, y1, { steps: 5 });
+      await page.mouse.move(right, y2, { steps: 5 });
+      await page.mouse.move(left, y2, { steps: 5 });
+      await page.mouse.move(left, y1, { steps: 5 });
+    } else {
+      await page.mouse.move(right, y2, { steps: 5 });
+    }
     await page.mouse.up();
-    await page.getByRole('button', { name: 'Ler só este trecho' }).click();
-    await expect(page.getByText('Trecho adicionado ao texto da página.')).toBeVisible({ timeout: 30_000 });
   }
-  await readRegion(0.375, 0.46);
-  await readRegion(0.225, 0.46);
+  await page.getByRole('button', { name: 'Recuperar trecho' }).click();
+  await markRegion(0.375, 0.46);
+  await page.getByRole('button', { name: 'Ler só este trecho' }).click();
+  await expect(page.getByText('Trecho adicionado ao texto da página.')).toBeVisible();
+  await page.getByRole('button', { name: 'Recuperar trecho' }).click();
+  await markRegion(0.225, 0.46);
+  await page.getByRole('button', { name: 'Mover página' }).click();
+  await expect(page.getByText('1 trecho marcado', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Recuperar trecho' }).click();
+  await markRegion(0.64, 0.73, true);
+  await expect(page.getByText('2 trechos marcados', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Ler 2 trechos marcados' }).click();
+  await expect(page.getByText('2 trechos adicionados ao texto da página.')).toBeVisible({ timeout: 30_000 });
 
   await page.getByRole('button', { name: 'Exportar PDF e texto' }).click();
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: 'Baixar .txt' }).click();
   const text = await readFile((await (await download).path())!, 'utf8');
-  expect(text).toMatch(/\[Página com imagem\][\s\S]*PRIMEIRA[\s\S]*SEGUNDA[\s\S]*TERCEIRA/);
+  expect(text).toMatch(/\[Página com imagem\][\s\S]*PRIMEIRA[\s\S]*SEGUNDA[\s\S]*TERCEIRA[\s\S]*QUARTA/);
+  expect(text).not.toContain('INTERVALO');
   expect(text.match(/TERCEIRA/g)).toHaveLength(1);
 
   await page.reload();
@@ -212,7 +235,7 @@ test('backs up, deletes and restores a saved review from Meus livros', async ({ 
 test('reconnects to the Android OCR queue and imports its pages after resuming', async ({ page }, testInfo) => {
   // The browser runner exercises the bridge contract with a persisted native-job stub.
   await page.addInitScript(() => {
-    type MockJob = { documentId: string; runId: string; pages: number[]; font: string; language: string };
+    type MockJob = { documentId: string; runId: string; pages: number[]; font: string; language: string; pixelLimit: number; dpi: number; copyMs: number };
     type State = { job: MockJob; running: boolean; count: number };
     const key = 'test-background-state';
     Object.assign(window, {
@@ -234,7 +257,7 @@ test('reconnects to the Android OCR queue and imports its pages after resuming',
           if (method === 'pause') { update({ ...current, running: false }); return; }
           return { ...current.job, running: current.running, total: current.job.pages.length,
             results: current.job.pages.slice(options?.after ?? 0, current.count).map((number) => ({
-              pageNumber: number, widthPt: 240, heightPt: 320, width: 240, height: 320,
+              pageNumber: number, elapsedMs: 1500, widthPt: 240, heightPt: 320, width: 240, height: 320,
               hocr: `<p class="ocr_par"><span class="ocr_line" title="bbox 20 50 150 65"><span class="ocrx_word" title="x_wconf 95">Página nativa ${number}</span></span></p>`,
             })) };
         },
@@ -250,12 +273,16 @@ test('reconnects to the Android OCR queue and imports its pages after resuming',
   await page.locator('input[type=file][accept*="pdf"]').setInputFiles(file);
   await page.getByRole('button', { name: 'Processar páginas pendentes' }).click();
   await expect(page.getByRole('button', { name: 'Concluída · ações da página 1' })).toBeVisible();
+  const job = await page.evaluate(() => JSON.parse(localStorage.getItem('test-background-state')!).job);
+  expect(job).toMatchObject({ dpi: 200, pixelLimit: 1850 });
+  expect(job.copyMs).toBeGreaterThanOrEqual(0);
   await page.getByRole('button', { name: 'Pausar fila' }).click();
   await page.reload();
   await page.getByRole('button', { name: 'Meus livros', exact: true }).click();
   await expect(page.getByText(/OCR em segundo plano · 1\/2 · Pausado/)).toBeVisible();
   await page.getByRole('button', { name: 'Retomar OCR em segundo plano' }).click();
   await expect(page.getByText(/2 de 2 páginas com OCR/)).toBeVisible();
+  await expect(page.getByText(/Cópia inicial: .*Média de processamento: 1.5 s por página/)).toBeVisible();
   await page.locator('input[type=file][accept*="pdf"]').setInputFiles(file);
   await expect(page.getByText(/Revisão restaurada de 2 páginas/)).toBeVisible();
   await page.getByRole('button', { name: 'Ordem de leitura' }).click();
