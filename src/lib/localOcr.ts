@@ -13,7 +13,7 @@ export function recognizePage(
   height: number,
   heightPt: number,
   font: FontKey,
-  crop = false,
+  segmentation: 'page' | 'paragraph' | 'sparse' = 'page',
 ): Promise<TextBlock[]> {
   const task = queue.then(async () => {
     const langs = language === 'pt-BR' ? 'por' : language === 'en' ? 'eng' : 'por+eng';
@@ -36,7 +36,7 @@ export function recognizePage(
     }
 
     const { worker } = engine;
-    await worker.setParameters({ tessedit_pageseg_mode: crop ? PSM.SPARSE_TEXT : PSM.AUTO });
+    await worker.setParameters({ tessedit_pageseg_mode: segmentation === 'paragraph' ? PSM.SINGLE_BLOCK : segmentation === 'sparse' ? PSM.SPARSE_TEXT : PSM.AUTO });
     let timeout: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
       timeout = setTimeout(() => reject(new Error('A leitura desta página excedeu três minutos.')), 180_000);

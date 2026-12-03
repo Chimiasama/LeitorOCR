@@ -278,7 +278,7 @@ export async function buildFaithfulPdf({
   const fallbackFont = await getEmbeddedFont('eb-garamond', 'normal', 'normal');
 
   const exportPages = pages
-    .filter((p) => mode === 'searchable-overlay' || p.status === 'done' || p.status === 'error')
+    .filter((p) => mode === 'searchable-overlay' || p.status === 'done' || p.status === 'error' || p.status === 'image')
     .sort((a, b) => a.pageNumber - b.pageNumber);
 
   if (exportPages.length === 0) {
@@ -291,7 +291,7 @@ export async function buildFaithfulPdf({
 
     const needsBitmap =
       mode === 'searchable-overlay' ||
-      pageData.status === 'error' ||
+      (pageData.status === 'error' || pageData.status === 'image') ||
       pageData.illustrations.length > 0;
 
     let widthPt = pageData.widthPt || 595;
@@ -300,7 +300,7 @@ export async function buildFaithfulPdf({
     // Text-only reconstructed pages require zero bitmaps -> tiny crisp vector PDF!
     let canvas: HTMLCanvasElement | null = null;
     if (needsBitmap) {
-      const targetDpi = mode === 'searchable-overlay' || pageData.status === 'error' ? 140 : 170;
+      const targetDpi = mode === 'searchable-overlay' || (pageData.status === 'error' || pageData.status === 'image') ? 140 : 170;
       const rendered = await renderPageToCanvas(pdfProxy, pageData.pageNumber, targetDpi);
       canvas = rendered.canvas;
       widthPt = rendered.widthPt;
@@ -312,7 +312,7 @@ export async function buildFaithfulPdf({
       ? pageData.textBlocks
       : normalizeTextBlocksLayout(pageData.textBlocks);
 
-    if (mode === 'searchable-overlay' || pageData.status === 'error') {
+    if (mode === 'searchable-overlay' || (pageData.status === 'error' || pageData.status === 'image')) {
       if (canvas) {
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         if (ctx) optimizeGrayscaleIfMonochrome(ctx, canvas.width, canvas.height);

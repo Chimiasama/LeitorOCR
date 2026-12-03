@@ -100,3 +100,75 @@ test('jumps to a page in a 500-page PDF and keeps detailed OCR visible on mobile
   await expect(page.getByText('Página 12', { exact: true })).toBeInViewport();
   await expect(page.getByRole('button', { name: 'Leitura detalhada' })).toBeInViewport();
 });
+
+test('retries an image from the list and recovers missing lines without duplicating text', async ({ page }, testInfo) => {
+  await page.goto('/');
+  const scans = await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1000;
+    canvas.height = 1000;
+    const ctx = canvas.getContext('2d')!;
+    const background = () => {
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, 1000, 1000);
+    };
+    background();
+    ctx.fillStyle = '#135b89';
+    ctx.fillRect(160, 170, 680, 660);
+    const illustration = canvas.toDataURL();
+    background();
+    ctx.fillStyle = '#111';
+    ctx.font = '50px Arial';
+    ctx.fillText('PRIMEIRA linha do parágrafo.', 100, 290);
+    ctx.fillText('SEGUNDA linha do parágrafo.', 100, 355);
+    ctx.fillText('TERCEIRA linha já reconhecida.', 100, 420);
+    return [illustration, canvas.toDataURL()];
+  });
+  const pdf = await PDFDocument.create();
+  for (const scan of scans) {
+    const image = await pdf.embedPng(scan);
+    pdf.addPage([500, 500]).drawImage(image, { x: 0, y: 0, width: 500, height: 500 });
+  }
+  const filePath = testInfo.outputPath('trecho-e-imagem.pdf');
+  await writeFile(filePath, await pdf.save());
+  await page.locator('input[type=file]').setInputFiles(filePath);
+
+  const actions = (status: string) => page.getByRole('button', { name: `${status} · ações da página 1` });
+  await actions('Na fila').click();
+  await page.getByRole('button', { name: 'Reprocessar página 1', exact: true }).click();
+  await actions('Erro').click({ timeout: 30_000 });
+  await page.getByRole('button', { name: 'Leitura detalhada da página 1' }).click();
+  await actions('Erro').click({ timeout: 30_000 });
+  await page.getByRole('button', { name: 'Marcar página 1 como imagem' }).click();
+  await expect(actions('Imagem')).toBeVisible();
+  await page.getByLabel('Só erros').check();
+  await expect(actions('Imagem')).toHaveCount(0);
+  await page.getByLabel('Só erros').uncheck();
+  await page.getByRole('button', { name: 'Pág. 002' }).click();
+
+  async function readRegion(top: number, bottom: number) {
+    await page.getByRole('button', { name: 'Recuperar trecho' }).click();
+    const scan = page.getByAltText('Página digitalizada 2');
+    await scan.scrollIntoViewIfNeeded();
+    const bounds = (await scan.boundingBox())!;
+    await page.mouse.move(bounds.x + bounds.width * 0.07, bounds.y + bounds.height * top);
+    await page.mouse.down();
+    await page.mouse.move(bounds.x + bounds.width * 0.94, bounds.y + bounds.height * bottom, { steps: 5 });
+    await page.mouse.up();
+    await page.getByRole('button', { name: 'Ler só este trecho' }).click();
+    await expect(page.getByText('Trecho adicionado ao texto da página.')).toBeVisible({ timeout: 30_000 });
+  }
+  await readRegion(0.375, 0.46);
+  await readRegion(0.225, 0.46);
+
+  await page.getByRole('button', { name: 'Exportar PDF e texto' }).click();
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Baixar .txt' }).click();
+  const text = await readFile((await (await download).path())!, 'utf8');
+  expect(text).toMatch(/\[Página com imagem\][\s\S]*PRIMEIRA[\s\S]*SEGUNDA[\s\S]*TERCEIRA/);
+  expect(text.match(/TERCEIRA/g)).toHaveLength(1);
+
+  await page.reload();
+  await page.locator('input[type=file]').setInputFiles(filePath);
+  await expect(actions('Imagem')).toBeVisible();
+});

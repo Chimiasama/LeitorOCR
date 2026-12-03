@@ -1,3 +1,4 @@
+import type { NormalizedBox } from '../types/ocr';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
@@ -118,6 +119,7 @@ export async function renderPdfPageForOcr(
   pageNumber: number,
   targetDpi = 200,
   heavyEnhance = false,
+  region?: NormalizedBox,
 ): Promise<RenderedPageBitmap> {
   const page = await pdfDoc.getPage(pageNumber);
   const baseViewport = page.getViewport({ scale: 1 });
@@ -132,8 +134,12 @@ export async function renderPdfPageForOcr(
 
   const viewport = page.getViewport({ scale: clampedScale });
   const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.floor(viewport.width));
-  canvas.height = Math.max(1, Math.floor(viewport.height));
+  const x = region ? region.xmin * viewport.width / 1000 : 0;
+  const y = region ? region.ymin * viewport.height / 1000 : 0;
+  const width = region ? (region.xmax - region.xmin) * viewport.width / 1000 : viewport.width;
+  const height = region ? (region.ymax - region.ymin) * viewport.height / 1000 : viewport.height;
+  canvas.width = Math.max(1, Math.ceil(width));
+  canvas.height = Math.max(1, Math.ceil(height));
 
   const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
   if (!ctx) {
@@ -141,46 +147,49 @@ export async function renderPdfPageForOcr(
     throw new Error('Falha ao inicializar contexto 2D para renderização da página.');
   }
 
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  try {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-  await page.render({
-    canvasContext: ctx,
-    canvas,
-    viewport,
-  }).promise;
+    await page.render({
+      canvasContext: ctx,
+      canvas,
+      viewport,
+      transform: region ? [1, 0, 0, 1, -x, -y] : undefined,
+    }).promise;
 
-  // In heavy recovery mode, apply local contrast stretch so faint/aged ink becomes crisp for stubborn pages
-  if (heavyEnhance) {
-    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const d = imgData.data;
-    for (let i = 0; i < d.length; i += 4) {
-      for (let c = 0; c < 3; c++) {
-        const v = d[i + c];
-        const stretched = v < 40 ? 0 : v > 225 ? 255 : Math.round(((v - 40) / 185) * 255);
-        d[i + c] = stretched;
+    // In heavy recovery mode, apply local contrast stretch so faint/aged ink becomes crisp for stubborn pages
+    if (heavyEnhance) {
+      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const d = imgData.data;
+      for (let i = 0; i < d.length; i += 4) {
+        for (let c = 0; c < 3; c++) {
+          const v = d[i + c];
+          const stretched = v < 40 ? 0 : v > 225 ? 255 : Math.round(((v - 40) / 185) * 255);
+          d[i + c] = stretched;
+        }
       }
+      ctx.putImageData(imgData, 0, 0);
     }
-    ctx.putImageData(imgData, 0, 0);
+
+    const isBlank = !region && detectBlankCanvas(ctx, canvas.width, canvas.height);
+    const jpegQuality = heavyEnhance ? 0.94 : targetDpi <= 220 ? 0.84 : 0.89;
+    const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
+
+    const result: RenderedPageBitmap = {
+      dataUrl,
+      mimeType: 'image/jpeg',
+      pixelWidth: canvas.width,
+      pixelHeight: canvas.height,
+      widthPt,
+      heightPt,
+      isBlank,
+    };
+
+    return result;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+    page.cleanup();
   }
-
-  const isBlank = detectBlankCanvas(ctx, canvas.width, canvas.height);
-  const jpegQuality = heavyEnhance ? 0.94 : targetDpi <= 220 ? 0.84 : 0.89;
-  const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
-
-  const result: RenderedPageBitmap = {
-    dataUrl,
-    mimeType: 'image/jpeg',
-    pixelWidth: canvas.width,
-    pixelHeight: canvas.height,
-    widthPt,
-    heightPt,
-    isBlank,
-  };
-
-  canvas.width = 0;
-  canvas.height = 0;
-  page.cleanup();
-
-  return result;
 }

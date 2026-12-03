@@ -32,14 +32,7 @@ import {
 import { FONT_CATALOG, FONT_MAP, resolveFontKey } from '../lib/fontCatalog';
 import { cleanIndexLeaders } from '../lib/layoutNormalizer';
 import { CroppedIllustration } from './CroppedIllustration';
-import type { FontKey, IllustrationRegion, PageOcrResult, TextBlock } from '../types/ocr';
-
-export interface NormalizedBox {
-  ymin: number;
-  xmin: number;
-  ymax: number;
-  xmax: number;
-}
+import type { FontKey, IllustrationRegion, NormalizedBox, PageOcrResult, TextBlock } from '../types/ocr';
 
 interface PageInspectorProps {
   page: PageOcrResult;
@@ -100,6 +93,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   const [startPt, setStartPt] = useState<{ x: number; y: number } | null>(null);
   const [lassoPoints, setLassoPoints] = useState<Array<{ x: number; y: number }>>([]);
   const [drawnBox, setDrawnBox] = useState<NormalizedBox | null>(null);
+  const [cropNotice, setCropNotice] = useState<{ message: string; error: boolean } | null>(null);
   const [isReadingCrop, setIsReadingCrop] = useState(false);
 
   const normalizedBlocks = page.textBlocks;
@@ -205,15 +199,20 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   const clearSelection = () => {
     setDrawnBox(null);
     setLassoPoints([]);
+    setCropNotice(null);
   };
 
   const handleRunCropOcr = async () => {
-    if (!drawnBox || isReadingCrop) return;
+    if (!drawnBox || queueBusy || isReadingCrop) return;
+    setCropNotice(null);
     setIsReadingCrop(true);
     try {
       await onOcrCropRegion(page.pageNumber, drawnBox);
       clearSelection();
       setPointerTool('inspect');
+      setCropNotice({ message: 'Trecho adicionado ao texto da página.', error: false });
+    } catch (error) {
+      setCropNotice({ message: error instanceof Error ? error.message : 'Falha ao ler o trecho.', error: true });
     } finally {
       setIsReadingCrop(false);
     }
@@ -343,10 +342,15 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
             <p className="text-xs text-slate-600">
               {page.status === 'done' ? `${page.textBlocks.length} blocos${avgConfidence === null ? '' : ` · ${avgConfidence}% de confiança`}`
                 : page.status === 'processing' ? 'Reconhecendo texto…'
-                : page.status === 'error' ? 'Falha na leitura' : 'Aguardando OCR'}
+                : page.status === 'error' ? 'Falha na leitura' : page.status === 'image' ? 'Página com imagem' : 'Aguardando OCR'}
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            <button type="button" disabled={queueBusy || !page.previewImageUrl}
+              onClick={() => { setViewMode('split'); setPointerTool('rect'); clearSelection(); }}
+              className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium disabled:opacity-50">
+              <ScanText className="h-3.5 w-3.5" /> Recuperar trecho
+            </button>
             <button type="button" disabled={queueBusy} onClick={() => onReprocessPage(page.pageNumber)}
               className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium disabled:opacity-50">
               <RefreshCw className="h-3.5 w-3.5" /> {page.status === 'pending' ? 'Ler página' : 'Reprocessar'}
@@ -358,6 +362,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
           </div>
         </div>
       </div>
+      {cropNotice && <p role={cropNotice.error ? 'alert' : 'status'} className="px-4 py-2 text-xs">{cropNotice.message}</p>}
       <div className="shrink-0 border-b border-slate-200 bg-white px-4 py-2">
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           {viewMode === 'split' && page.previewImageUrl && (
@@ -457,23 +462,23 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
       {pointerTool !== 'inspect' && (
         <div className="px-4 py-2.5 bg-blue-50 border-b border-blue-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <p className="text-xs text-blue-900 font-medium">
-            {drawnBox
+            {drawnBox && !isDrawing
               ? 'Área selecionada na digitalização original. Escolha o ajuste:'
               : pointerTool === 'lasso'
                 ? 'Arraste o dedo ou mouse circulando a palavra ou desenho que deseja corrigir na página à esquerda.'
-                : 'Arraste o dedo ou mouse desenhando um quadrado ao redor do trecho que deseja corrigir na página à esquerda.'}
+                : 'Desenhe uma caixa ao redor das linhas que faltam na digitalização.'}
           </p>
 
-          {drawnBox && (
+          {drawnBox && !isDrawing && (
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={isReadingCrop}
+                disabled={queueBusy || isReadingCrop}
                 onClick={() => void handleRunCropOcr()}
                 className="min-h-[44px] px-4 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 disabled:opacity-60 transition-colors inline-flex items-center gap-2 whitespace-nowrap"
               >
                 {isReadingCrop ? <Loader2 className="w-4 h-4 animate-spin" /> : <ScanText className="w-4 h-4" />}
-                Ler Texto deste Trecho
+                Ler só este trecho
               </button>
               <button
                 type="button"

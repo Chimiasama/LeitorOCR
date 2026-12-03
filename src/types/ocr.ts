@@ -45,6 +45,8 @@ export interface TextBlock {
   confidence: number;
 }
 
+export interface NormalizedBox { xmin: number; xmax: number; ymin: number; ymax: number }
+
 export interface PageOcrResult {
   pageNumber: number;
   widthPt: number;
@@ -55,7 +57,7 @@ export interface PageOcrResult {
   illustrations: IllustrationRegion[];
   textBlocks: TextBlock[];
   previewImageUrl?: string;
-  status: 'pending' | 'processing' | 'done' | 'error';
+  status: 'pending' | 'processing' | 'done' | 'error' | 'image';
   errorMessage?: string;
 }
 
