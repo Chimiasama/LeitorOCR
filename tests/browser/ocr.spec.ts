@@ -99,6 +99,15 @@ test('jumps to a page in a 500-page PDF and keeps detailed OCR visible on mobile
   await page.getByRole('button', { name: 'Ir', exact: true }).click();
   await expect(page.getByText('Página 12', { exact: true })).toBeInViewport();
   await expect(page.getByRole('button', { name: 'Leitura detalhada' })).toBeInViewport();
+  await page.getByRole('button', { name: 'Próxima página', exact: true }).click();
+  await expect(page.getByText('Página 13', { exact: true })).toBeInViewport();
+  await page.getByRole('button', { name: 'Ordem de leitura' }).click();
+  await page.getByRole('button', { name: 'Página anterior', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Ordem de leitura — Página 12' })).toBeVisible();
+  await page.getByRole('button', { name: 'Scan e texto' }).click();
+  await page.getByLabel('Só erros').check();
+  await expect(page.getByRole('button', { name: 'Próxima página com erro' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Página anterior com erro' })).toBeDisabled();
 });
 
 test('retries an image from the list and recovers missing lines without duplicating text', async ({ page }, testInfo) => {
@@ -127,7 +136,7 @@ test('retries an image from the list and recovers missing lines without duplicat
     return [illustration, canvas.toDataURL()];
   });
   const pdf = await PDFDocument.create();
-  for (const scan of scans) {
+  for (const scan of [scans[0], scans[1], scans[0]]) {
     const image = await pdf.embedPng(scan);
     pdf.addPage([500, 500]).drawImage(image, { x: 0, y: 0, width: 500, height: 500 });
   }
@@ -140,8 +149,18 @@ test('retries an image from the list and recovers missing lines without duplicat
   await page.getByRole('button', { name: 'Reprocessar página 1', exact: true }).click();
   await actions('Erro').click({ timeout: 30_000 });
   await page.getByRole('button', { name: 'Leitura detalhada da página 1' }).click();
-  await actions('Erro').click({ timeout: 30_000 });
+  await expect(actions('Erro')).toBeVisible({ timeout: 30_000 });
+  await page.getByRole('button', { name: 'Na fila · ações da página 3' }).click();
+  await page.getByRole('button', { name: 'Reprocessar página 3', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Erro · ações da página 3' })).toBeVisible({ timeout: 30_000 });
+  await page.getByLabel('Só erros').check();
+  await page.getByRole('button', { name: 'Próxima página com erro' }).click();
+  await expect(page.getByText('Página 3', { exact: true })).toBeInViewport();
+  await page.getByRole('button', { name: 'Página anterior com erro' }).click();
+  await expect(page.getByText('Página 1', { exact: true })).toBeInViewport();
+  await actions('Erro').click();
   await page.getByRole('button', { name: 'Marcar página 1 como imagem' }).click();
+  await page.getByLabel('Só erros').uncheck();
   await expect(actions('Imagem')).toBeVisible();
   await page.getByLabel('Só erros').check();
   await expect(actions('Imagem')).toHaveCount(0);

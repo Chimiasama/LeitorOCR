@@ -27,7 +27,7 @@ import { shareExport, usesNativeExports } from './lib/saveExport';
 import { buildFaithfulPdf } from './lib/pdfReconstructor';
 import { generateSampleScannedPdf } from './lib/sampleScannedPdf';
 import { mergeOcrRegion } from './lib/mergeOcrRegion';
-import { PageInspector } from './components/PageInspector';
+import { PageInspector, type InspectorView } from './components/PageInspector';
 import { FontCatalogView } from './components/FontCatalogView';
 import { PythonPipelineView } from './components/PythonPipelineView';
 import type {
@@ -59,6 +59,7 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<ActiveSection>('studio');
   const [docMeta, setDocMeta] = useState<PdfDocumentMeta | null>(null);
   const [pages, setPages] = useState<PageOcrResult[]>([]);
+  const [inspectorView, setInspectorView] = useState<InspectorView>('split');
   const [selectedPageNum, setSelectedPageNum] = useState<number>(1);
   const [isOpeningPdf, setIsOpeningPdf] = useState(false);
   const [progressNotice, setProgressNotice] = useState<string | null>(null);
@@ -186,6 +187,7 @@ export default function App() {
       else if (restored.size) setProgressNotice(`Revisão restaurada de ${restored.size} páginas neste dispositivo.`);
       setPages(initialPages);
       setSelectedPageNum(1);
+      setInspectorView('split');
       setOnlyErrors(false);
       setPageActions(null);
       setLastExportedFile(null);
@@ -780,6 +782,10 @@ export default function App() {
     nativeTiming.pageMs !== undefined ? `Média de processamento: ${(nativeTiming.pageMs / 1000).toFixed(1)} s por página` : null,
   ].filter(Boolean).join(' · ');
   const activePage = pages.find((p) => p.pageNumber === selectedPageNum) ?? null;
+  const reviewPages = onlyErrors ? pages.filter((page) => page.status === 'error') : pages;
+  const previousPage = reviewPages.reduce<number | undefined>((previous, page) =>
+    page.pageNumber < selectedPageNum ? page.pageNumber : previous, undefined);
+  const nextPage = reviewPages.find((page) => page.pageNumber > selectedPageNum)?.pageNumber;
 
   return (
     <div className="flex min-h-dvh w-full min-w-0 flex-col bg-slate-50 text-slate-900 lg:h-dvh">
@@ -1279,7 +1285,7 @@ export default function App() {
             )}
             {/* Compact Page Queue Table */}
             <div className="max-h-40 lg:max-h-none lg:min-h-40 lg:flex-1 overflow-y-auto divide-y divide-slate-100">
-              {pages.filter((p) => !onlyErrors || p.status === 'error').map((p) => {
+              {reviewPages.map((p) => {
                 const isSelected = p.pageNumber === selectedPageNum;
                 const status = { done: 'Concluída', processing: 'Lendo…', error: 'Erro', pending: 'Na fila', image: 'Imagem' }[p.status];
                 const expanded = pageActions === p.pageNumber;
@@ -1412,6 +1418,12 @@ export default function App() {
               <PageInspector
                 key={activePage.pageNumber}
                 page={activePage}
+                viewMode={inspectorView}
+                setViewMode={setInspectorView}
+                previousPage={previousPage}
+                nextPage={nextPage}
+                errorsOnly={onlyErrors}
+                onSelectPage={selectPage}
                 queueBusy={busy}
                 globalFontOverride={globalFontOverride}
                 onUpdateTextBlock={handleUpdateTextBlock}

@@ -34,7 +34,15 @@ import { cleanIndexLeaders } from '../lib/layoutNormalizer';
 import { CroppedIllustration } from './CroppedIllustration';
 import type { FontKey, IllustrationRegion, NormalizedBox, OcrSelection, PageOcrResult, TextBlock } from '../types/ocr';
 
+export type InspectorView = 'split' | 'word-doc' | 'text-blocks';
+
 interface PageInspectorProps {
+  viewMode: InspectorView;
+  setViewMode: (view: InspectorView) => void;
+  previousPage?: number;
+  nextPage?: number;
+  errorsOnly: boolean;
+  onSelectPage: (pageNumber: number) => void;
   page: PageOcrResult;
   queueBusy: boolean;
   globalFontOverride: FontKey | 'auto';
@@ -57,6 +65,12 @@ type PointerTool = 'inspect' | 'rect' | 'lasso';
 
 export const PageInspector: React.FC<PageInspectorProps> = ({
   page,
+  viewMode,
+  setViewMode,
+  previousPage,
+  nextPage,
+  errorsOnly,
+  onSelectPage,
   queueBusy,
   globalFontOverride,
   onUpdateTextBlock,
@@ -69,13 +83,13 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   onReprocessPage,
   onHeavyReprocessPage,
 }) => {
-  const [viewMode, setViewMode] = useState<'split' | 'word-doc' | 'text-blocks'>('split');
   const [showOverlayBoxes, setShowOverlayBoxes] = useState(true);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [pointerTool, setPointerTool] = useState<PointerTool>('inspect');
 
   // Word-style whole-page editor & column layout state
   const [wordDraftText, setWordDraftText] = useState('');
+  const appliedWordDraft = useRef('');
   const [wordColumns, setWordColumns] = useState<1 | 2 | 3>(1);
   const [wordFontKey, setWordFontKey] = useState<FontKey>(resolveFontKey(page.dominantFontFamily));
   const [wordFontSizePt, setWordFontSizePt] = useState<number>(11);
@@ -85,7 +99,8 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   // Sync Word editor buffer when switching pages or finishing OCR
   useEffect(() => {
     const ordered = page.textBlocks;
-    setWordDraftText(ordered.map((b) => b.text).join('\n\n'));
+    appliedWordDraft.current = ordered.map((b) => b.text).join('\n\n');
+    setWordDraftText(appliedWordDraft.current);
     setWordFontKey(resolveFontKey(page.dominantFontFamily));
     setSelectedBlockId(null);
     setWordAppliedNotice(false);
@@ -345,24 +360,47 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
       });
     }
 
+    appliedWordDraft.current = wordDraftText;
     onReplacePageBlocks(page.pageNumber, newBlocks);
     setWordAppliedNotice(true);
     setTimeout(() => setWordAppliedNotice(false), 2500);
   };
 
+  const navigate = (pageNumber?: number) => {
+    if (pageNumber === undefined || isDrawing || isReadingCrop) return;
+    const draftChanged = wordDraftText !== appliedWordDraft.current;
+    if (draftChanged && !window.confirm('O texto do editor ainda não foi aplicado. Trocar de página mesmo assim?')) return;
+    if (selections.length && !window.confirm('Há trechos marcados que ainda não foram lidos. Trocar de página mesmo assim?')) return;
+    onSelectPage(pageNumber);
+  };
+
   return (
     <div className="flex min-h-0 min-w-0 w-full flex-col lg:h-full">
       <div className="sticky top-0 z-20 shrink-0 border-b border-slate-200 bg-white px-4 py-2 shadow-sm">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
+        <nav aria-label="Navegação da revisão" className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2">
+          <button type="button" onClick={() => navigate(previousPage)}
+            disabled={previousPage === undefined || isDrawing || isReadingCrop}
+            aria-label={errorsOnly ? 'Página anterior com erro' : 'Página anterior'}
+            className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-slate-200 px-2 text-xs font-medium disabled:opacity-40">
+            <ArrowLeft className="h-4 w-4" /> Voltar
+          </button>
+          <div className="min-w-0 text-center" aria-live="polite">
             <p className="text-sm font-semibold text-slate-900">Página {page.pageNumber}</p>
+            {errorsOnly && <p className="text-xs text-blue-700">Só erros</p>}
             <p className="text-xs text-slate-600">
               {page.status === 'done' ? `${page.textBlocks.length} blocos${avgConfidence === null ? '' : ` · ${avgConfidence}% de confiança`}`
                 : page.status === 'processing' ? 'Reconhecendo texto…'
                 : page.status === 'error' ? 'Falha na leitura' : page.status === 'image' ? 'Página com imagem' : 'Aguardando OCR'}
             </p>
           </div>
-          <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={() => navigate(nextPage)}
+            disabled={nextPage === undefined || isDrawing || isReadingCrop}
+            aria-label={errorsOnly ? 'Próxima página com erro' : 'Próxima página'}
+            className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-slate-200 px-2 text-xs font-medium disabled:opacity-40">
+            Avançar <ArrowRight className="h-4 w-4" />
+          </button>
+        </nav>
+        <div className="mt-2 flex flex-wrap gap-2">
             <button type="button" disabled={queueBusy || !page.previewImageUrl}
               onClick={() => { setViewMode('split'); setPointerTool(pointerTool === 'inspect' || viewMode !== 'split' ? 'rect' : 'inspect'); }}
               className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium disabled:opacity-50">
@@ -376,7 +414,6 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
               className="inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-blue-700 px-3 text-xs font-medium text-white disabled:opacity-50">
               <Zap className="h-3.5 w-3.5" /> Leitura detalhada
             </button>
-          </div>
         </div>
       </div>
       {cropNotice && <p role={cropNotice.error ? 'alert' : 'status'} className="px-4 py-2 text-xs">{cropNotice.message}</p>}
@@ -436,7 +473,8 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
             <button
               type="button"
               onClick={() => {
-                setWordDraftText(normalizedBlocks.map((b) => b.text).join('\n\n'));
+                appliedWordDraft.current = normalizedBlocks.map((b) => b.text).join('\n\n');
+                setWordDraftText(appliedWordDraft.current);
                 setWordAppliedNotice(false);
                 setViewMode('word-doc');
               }}
