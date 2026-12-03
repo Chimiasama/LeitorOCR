@@ -92,7 +92,7 @@ export const FontCatalogView: React.FC<FontCatalogViewProps> = ({
               }`}
             >
               <div className="space-y-3">
-                <div className="flex items-start justify-between gap-4">
+                <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <h3 className="text-sm font-semibold text-slate-900">{font.label}</h3>
                     <p className="text-xs text-slate-500 mt-0.5">
@@ -113,7 +113,7 @@ export const FontCatalogView: React.FC<FontCatalogViewProps> = ({
                 </div>
 
                 <div
-                  className="p-4 rounded-lg bg-slate-50 border border-slate-100 text-slate-900 text-xl leading-snug min-h-[84px] flex items-center"
+                  className="p-4 rounded-lg bg-slate-50 border border-slate-100 text-slate-900 text-xl leading-snug min-h-[84px] [overflow-wrap:anywhere]"
                   style={{ fontFamily: font.cssFamily }}
                 >
                   {previewText || font.sampleText}

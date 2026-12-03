@@ -261,3 +261,74 @@ test('reconnects to the Android OCR queue and imports its pages after resuming',
   await page.getByRole('button', { name: 'Ordem de leitura' }).click();
   await expect(page.getByRole('textbox').filter({ visible: true }).last()).toHaveValue('Página nativa 1');
 });
+
+test('fits the phone viewport and keeps text readable even when older OCR boxes overlap', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  await page.goto('/');
+  const pdf = await PDFDocument.create();
+  pdf.addPage([400, 600]);
+  const file = testInfo.outputPath('blocos-sobrepostos.pdf');
+  await writeFile(file, await pdf.save());
+  await page.locator('input[type=file][accept*="pdf"]').setInputFiles(file);
+  await page.getByRole('button', { name: 'Pág. 001' }).waitFor();
+  await page.evaluate(() => new Promise<void>((resolve, reject) => {
+    const request = indexedDB.open('leitorocr-progress', 2);
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const tx = db.transaction(['pages', 'books'], 'readwrite');
+      const keys = tx.objectStore('books').getAllKeys();
+      keys.onsuccess = () => {
+        const template = {
+          role: 'body', fontKey: 'eb-garamond', fontWeight: 'normal', fontStyle: 'normal',
+          alignment: 'left', fontSizePt: 12, colorHex: '#1A1817', confidence: 95,
+          xmin: 720, xmax: 910, ymin: 180, ymax: 196,
+        };
+        tx.objectStore('pages').put({ documentId: keys.result[0], page: {
+          pageNumber: 1, widthPt: 400, heightPt: 600, status: 'done', detectedLanguage: 'Português',
+          dominantFontFamily: 'eb-garamond', paperTintHex: '#FFFFFF', illustrations: [],
+          textBlocks: [
+            { ...template, id: 'first', text: 'Primeiro bloco.\n' + 'Uma linha longa de texto reconhecido. '.repeat(10) },
+            { ...template, id: 'second', ymin: 184, text: 'Segundo bloco.\n' + 'UmaPalavraSemEspaço'.repeat(26) + '\nÚltima linha do bloco.' },
+          ],
+        } });
+      };
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+  }));
+  await page.reload();
+  await page.locator('input[type=file][accept*="pdf"]').setInputFiles(file);
+  const panel = page.getByLabel('Texto reconhecido da página');
+  const blocks = panel.getByRole('button');
+  await expect(blocks).toHaveCount(2);
+  const assertFits = async () => {
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(await page.evaluate(() => window.innerWidth));
+  };
+  for (const width of [320, 390, 768, 1024]) {
+    await page.setViewportSize({ width, height: 740 });
+    await assertFits();
+    const [first, second] = await blocks.evaluateAll((buttons) => buttons.map((button) => {
+      const rect = button.getBoundingClientRect();
+      return { top: rect.top, bottom: rect.bottom, right: rect.right, height: button.clientHeight,
+        scrollHeight: button.scrollHeight, width: button.clientWidth, scrollWidth: button.scrollWidth };
+    }));
+    expect(first.bottom).toBeLessThan(second.top);
+    for (const block of [first, second]) {
+      expect(block.scrollHeight).toBeLessThanOrEqual(block.height + 1);
+      expect(block.scrollWidth).toBeLessThanOrEqual(block.width + 1);
+      expect(block.right).toBeLessThanOrEqual(width);
+    }
+  }
+  await page.setViewportSize({ width: 320, height: 740 });
+  await blocks.first().click();
+  await assertFits();
+  await page.getByRole('button', { name: 'Ordem de leitura' }).click();
+  await assertFits();
+  await page.getByRole('button', { name: 'Editor de colunas' }).click();
+  await assertFits();
+  for (const section of ['Exportação', 'Meus livros', 'Catálogo Tipográfico', 'Script Python']) {
+    await page.getByRole('button', { name: section, exact: true }).click();
+    await assertFits();
+  }
+});

@@ -741,7 +741,7 @@ export default function App() {
   const activePage = pages.find((p) => p.pageNumber === selectedPageNum) ?? null;
 
   return (
-    <div className="min-h-dvh lg:h-dvh flex flex-col bg-slate-50 text-slate-900">
+    <div className="flex min-h-dvh w-full min-w-0 flex-col bg-slate-50 text-slate-900 lg:h-dvh">
       <input
         ref={fileInputRef}
         type="file"
@@ -755,7 +755,7 @@ export default function App() {
       />
 
       {/* Strict 3-Zone Top Bar Contract */}
-      <header className="h-14 px-6 bg-white border-b border-slate-200 flex items-center justify-between gap-8 shrink-0">
+      <header className="flex min-h-14 min-w-0 shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-white px-3 sm:px-6 lg:gap-4">
         {/* Zone 1: Single-line Brand Wordmark */}
         <a
           href="#studio"
@@ -769,7 +769,7 @@ export default function App() {
         </a>
 
         {/* Zone 2: 4 Single-line Navigation Links */}
-        <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
+        <nav className="hidden min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-sm font-medium text-slate-600 lg:flex">
           <button
             type="button"
             onClick={() => setActiveSection('studio')}
@@ -835,7 +835,7 @@ export default function App() {
       </header>
 
       {/* Mobile Navigation Strip */}
-      <div className="md:hidden px-4 py-2 bg-white border-b border-slate-200 flex items-center gap-4 overflow-x-auto text-xs font-medium">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-slate-200 bg-white px-3 py-1 text-xs font-medium lg:hidden">
         {(
           [
             ['studio', 'Estúdio OCR'],
@@ -849,7 +849,7 @@ export default function App() {
             key={key}
             type="button"
             onClick={() => setActiveSection(key)}
-            className={`py-1 whitespace-nowrap shrink-0 ${
+            className={`min-h-9 py-1 ${
               activeSection === key ? 'text-blue-700 font-semibold' : 'text-slate-600'
             }`}
           >
@@ -879,7 +879,7 @@ export default function App() {
 
       {activeSection === 'export' && (
         <main className="flex-1 overflow-y-auto">
-          <div className="max-w-[960px] mx-auto px-6 py-10 space-y-6">
+          <div className="mx-auto max-w-[960px] space-y-6 break-words px-4 py-8 sm:px-6">
             <div className="border-b border-slate-200 pb-5 space-y-1.5">
               <h1 className="text-2xl font-bold tracking-tight text-slate-900">
                 Exportar PDF e texto
@@ -966,7 +966,7 @@ export default function App() {
               </div>
             )}
 
-            <div className="bg-white border border-slate-200 rounded-xl p-5 flex items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white p-5">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">Texto por página (.txt)</h3>
                 <p className="text-xs text-slate-500 mt-0.5">

@@ -49,7 +49,7 @@ export const PythonPipelineView: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
             onClick={() => downloadFile('requirements.txt', PYTHON_REQUIREMENTS)}
@@ -71,7 +71,7 @@ export const PythonPipelineView: React.FC = () => {
 
       {/* Interactive CLI Builder */}
       <section className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-        <div className="flex items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-sm font-semibold text-slate-900">
             Gerador de Comando CLI e Calibração de DPI
           </h2>
@@ -151,10 +151,10 @@ export const PythonPipelineView: React.FC = () => {
           </div>
         </div>
 
-        <div className="bg-slate-900 text-slate-100 rounded-lg p-3.5 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 overflow-x-auto">
+        <div className="bg-slate-900 text-slate-100 rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 items-start gap-3">
             <Terminal className="w-4 h-4 text-slate-400 shrink-0" />
-            <code className="text-xs font-mono whitespace-nowrap">{cliCommand}</code>
+            <code className="text-xs font-mono whitespace-pre-wrap [overflow-wrap:anywhere]">{cliCommand}</code>
           </div>
           <button
             type="button"
@@ -169,13 +169,13 @@ export const PythonPipelineView: React.FC = () => {
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pt-2 text-xs text-slate-600 border-t border-slate-100">
           <div className="space-y-1">
             <p className="font-semibold text-slate-900">1. Dependências do Sistema</p>
-            <p className="font-mono text-slate-700">
+            <p className="font-mono text-slate-700 [overflow-wrap:anywhere]">
               sudo apt install tesseract-ocr tesseract-ocr-por tesseract-ocr-eng tesseract-ocr-deu-frak
             </p>
           </div>
           <div className="space-y-1">
             <p className="font-semibold text-slate-900">2. Instalação Python</p>
-            <p className="font-mono text-slate-700">
+            <p className="font-mono text-slate-700 [overflow-wrap:anywhere]">
               pip install -r requirements.txt
             </p>
           </div>
@@ -190,7 +190,7 @@ export const PythonPipelineView: React.FC = () => {
 
       {/* Full Source Code Viewer */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-4 bg-slate-50/70">
+        <div className="px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70">
           <div className="flex items-center gap-2 text-xs text-slate-600">
             <span className="font-mono font-semibold text-slate-900">ocr_pdf_pro.py</span>
             <span aria-hidden="true">·</span>

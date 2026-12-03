@@ -334,7 +334,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   };
 
   return (
-    <div className="flex flex-col h-full min-h-0">
+    <div className="flex min-h-0 min-w-0 w-full flex-col lg:h-full">
       <div className="sticky top-0 z-20 shrink-0 border-b border-slate-200 bg-white px-4 py-2 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -366,7 +366,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
       <div className="shrink-0 border-b border-slate-200 bg-white px-4 py-2">
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           {viewMode === 'split' && page.previewImageUrl && (
-            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
               <button
                 type="button"
                 onClick={() => {
@@ -409,7 +409,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
             </div>
           )}
 
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+          <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
             <button
               type="button"
               onClick={() => setViewMode('split')}
@@ -417,7 +417,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                 viewMode === 'split' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Lado a Lado
+              Scan e texto
             </button>
             <button
               type="button"
@@ -431,7 +431,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
               }`}
             >
               <FileEdit className="w-3.5 h-3.5" />
-              Editor Word & Colunas
+              Editor de colunas
             </button>
             <button
               type="button"
@@ -510,7 +510,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
 
       {/* Main Content Area */}
       {viewMode === 'word-doc' ? (
-        <div className="flex-1 overflow-y-auto p-6">
+        <div className="min-w-0 flex-1 p-3 sm:p-6 lg:overflow-y-auto">
           <div className="max-w-4xl mx-auto bg-white border border-slate-200 rounded-xl p-6 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-100 pb-4">
               <div>
@@ -532,13 +532,13 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
 
             {wordAppliedNotice && (
               <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
-                Texto e colunas aplicados à página {page.pageNumber}. Alterne para &ldquo;Lado a Lado&rdquo; ou exporte o PDF para conferir o resultado.
+                Texto e colunas aplicados à página {page.pageNumber}. Alterne para &ldquo;Scan e texto&rdquo; para conferir o texto ou exporte o PDF para conferir o posicionamento.
               </div>
             )}
 
             {/* Word-style Formatting Toolbar */}
             <div className="flex flex-wrap items-center gap-3 p-3 bg-slate-50 border border-slate-200 rounded-lg">
-              <div className="flex items-center gap-1.5">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                 <Columns2 className="w-4 h-4 text-slate-600" />
                 <span className="text-xs font-medium text-slate-700">Colunas:</span>
                 {([1, 2, 3] as const).map((cols) => (
@@ -560,7 +560,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
               <select
                 value={wordFontKey}
                 onChange={(e) => setWordFontKey(e.target.value as FontKey)}
-                className="h-10 px-3 text-xs bg-white border border-slate-200 rounded-lg text-slate-800"
+                className="h-10 max-w-full px-3 text-xs bg-white border border-slate-200 rounded-lg text-slate-800"
               >
                 {FONT_CATALOG.map((f) => (
                   <option key={f.key} value={f.key}>
@@ -627,7 +627,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
           </div>
         </div>
       ) : viewMode === 'text-blocks' ? (
-        <div className="flex-1 overflow-y-auto p-6">
+        <div className="min-w-0 flex-1 p-3 sm:p-6 lg:overflow-y-auto">
           <div className="max-w-3xl mx-auto bg-white border border-slate-200 rounded-xl p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between border-b border-slate-100 pb-3 gap-2">
               <h3 className="text-sm font-semibold text-slate-900">
@@ -659,7 +659,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                         <span>
                           {index + 1}. {block.role} <span aria-hidden="true">·</span> {activeFont.label}
                         </span>
-                        <div className="flex items-center gap-2">
+                        <div className="flex min-w-0 flex-wrap items-center gap-2">
                           <button type="button" disabled={index === 0 || queueBusy}
                             aria-label={`Subir bloco ${index + 1}`} onClick={() => moveBlock(index, -1)}
                             className="h-10 rounded border px-3 disabled:opacity-40">↑</button>
@@ -674,7 +674,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                               })
                             }
                             aria-label="Selecionar fonte do bloco"
-                            className="h-10 px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
+                            className="h-10 max-w-full px-2.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800"
                           >
                             {FONT_CATALOG.map((f) => (
                               <option key={f.key} value={f.key}>
@@ -713,11 +713,11 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
           </div>
         </div>
       ) : (
-        <div className="flex-1 overflow-y-auto p-5 space-y-5">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start max-w-[1400px] mx-auto">
+        <div className="min-w-0 flex-1 space-y-5 p-3 sm:p-5 lg:overflow-y-auto">
+          <div className="mx-auto grid max-w-[1400px] min-w-0 grid-cols-1 items-start gap-5 lg:grid-cols-2">
             {/* Left Canvas: ALWAYS shows Original Scanned Page (even on error!) */}
             <div className="space-y-2">
-              <div className="flex items-center justify-between text-xs text-slate-600 px-1">
+              <div className="flex flex-wrap items-center justify-between gap-1 px-1 text-xs text-slate-600">
                 <span className="font-medium text-slate-800 inline-flex items-center gap-1.5">
                   <ImageIcon className="w-3.5 h-3.5 text-slate-500" />
                   Digitalização Original
@@ -835,156 +835,62 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
               </div>
             </div>
 
-            {/* Right Canvas: Reconstructed Page OR Stubborn-Page Deep Recovery Card */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-xs text-slate-600 px-1">
-                <span className="font-medium text-slate-800 inline-flex items-center gap-1.5">
-                  <TypeIcon className="w-3.5 h-3.5 text-blue-700" />
-                  Reconstrução Fiel (Desenhos + Tipografia Vetorial)
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handleAddManualBlock()}
-                  className="text-xs font-medium text-blue-700 hover:underline inline-flex items-center gap-1"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Novo Bloco
+            <div className="min-w-0 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                <h3 className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-800">
+                  <TypeIcon className="h-4 w-4 text-blue-700" />
+                  Texto reconhecido
+                </h3>
+                <button type="button" onClick={() => handleAddManualBlock()}
+                  className="inline-flex min-h-10 items-center gap-1 text-xs font-medium text-blue-700 hover:underline">
+                  <Plus className="h-4 w-4" /> Novo bloco
                 </button>
               </div>
 
-              <div
-                className="relative w-full border border-slate-200 rounded-lg overflow-hidden shadow-xs"
-                style={{
-                  aspectRatio: String(aspectRatio),
-                  backgroundColor: page.paperTintHex || '#FCFBF7',
-                  containerType: 'inline-size',
-                }}
-              >
+              <div aria-label="Texto reconhecido da página"
+                className="min-w-0 space-y-4 rounded-lg border border-slate-200 p-3 shadow-xs sm:p-5"
+                style={{ backgroundColor: page.paperTintHex || '#FCFBF7' }}>
                 {page.status === 'processing' ? (
-                  <div className="w-full h-full flex flex-col items-center justify-center gap-2 p-6 text-center">
-                    <RefreshCw className="w-5 h-5 text-blue-700 animate-spin" />
-                    <p className="text-xs font-medium text-slate-700">
-                      Reconhecendo texto no dispositivo…
-                    </p>
-                  </div>
+                  <p role="status" className="flex items-center gap-2 text-sm text-slate-700">
+                    <RefreshCw className="h-4 w-4 animate-spin text-blue-700" /> Reconhecendo texto no dispositivo…
+                  </p>
                 ) : page.status === 'error' ? (
-                  <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-4 bg-white">
-                    <div className="space-y-1.5 max-w-sm">
-                      <p className="text-sm font-semibold text-red-700">
-                        Leitura automática falhou nesta página
-                      </p>
-                      <p className="text-xs text-slate-600 leading-relaxed">
-                        {page.errorMessage || 'Tente a leitura detalhada ou selecione um trecho do scan.'}
-                      </p>
-                    </div>
-
-                  </div>
-                ) : page.status !== 'done' ? (
-                  <div className="w-full h-full flex items-center justify-center p-6 text-xs text-slate-500">
-                    Inicie o processamento OCR para visualizar a reconstrução tipográfica.
-                  </div>
+                  <p className="break-words text-sm text-red-700">
+                    {page.errorMessage || 'Tente a leitura detalhada ou selecione um trecho do scan.'}
+                  </p>
+                ) : page.status === 'image' ? (
+                  <p className="text-sm text-slate-600">Página marcada como imagem.</p>
+                ) : page.status === 'pending' ? (
+                  <p className="text-sm text-slate-600">Inicie o OCR para ver o texto da página.</p>
+                ) : normalizedBlocks.length === 0 ? (
+                  <p className="text-sm text-slate-600">Nenhum texto reconhecido nesta página.</p>
                 ) : (
-                  (() => {
-                    const paperColor = page.paperTintHex || '#FCFBF7';
+                  normalizedBlocks.map((block) => {
+                    const key = globalFontOverride !== 'auto' ? globalFontOverride : resolveFontKey(block.fontKey);
+                    const isSelected = selectedBlockId === block.id;
                     return (
-                      <div className="absolute inset-0">
-                        {page.previewImageUrl &&
-                          page.illustrations.map((ill) => (
-                            <div
-                              key={ill.id}
-                              style={{
-                                top: `${ill.ymin / 10}%`,
-                                left: `${ill.xmin / 10}%`,
-                                height: `${(ill.ymax - ill.ymin) / 10}%`,
-                                width: `${(ill.xmax - ill.xmin) / 10}%`,
-                              }}
-                              className="absolute overflow-hidden z-0"
-                            >
-                              <CroppedIllustration
-                                pageImageUrl={page.previewImageUrl!}
-                                ymin={ill.ymin}
-                                xmin={ill.xmin}
-                                ymax={ill.ymax}
-                                xmax={ill.xmax}
-                                label={ill.label}
-                                paperTintHex={paperColor}
-                                textBlocks={normalizedBlocks}
-                              />
-                            </div>
-                          ))}
-
-                        {normalizedBlocks.map((block) => (
-                          <div
-                            key={`bg-${block.id}`}
-                            aria-hidden="true"
-                            style={{
-                              top: `${block.ymin / 10}%`,
-                              left: `${block.xmin / 10}%`,
-                              width: `${(block.xmax - block.xmin) / 10}%`,
-                              height: `${Math.max(1.2, (block.ymax - block.ymin) / 10)}%`,
-                              backgroundColor: paperColor,
-                            }}
-                            className="absolute z-[1] pointer-events-none"
-                          />
-                        ))}
-
-                        {normalizedBlocks.map((block) => {
-                          const fontKey =
-                            globalFontOverride !== 'auto' ? globalFontOverride : resolveFontKey(block.fontKey);
-                          const fontEntry = FONT_MAP[fontKey];
-                          const isSelected = selectedBlockId === block.id;
-                          const boxWidthPct = Math.max(1.6, (block.xmax - block.xmin) / 10);
-                          const boxHeightPct = Math.max(1.2, (block.ymax - block.ymin) / 10);
-                          const displayText = cleanIndexLeaders(block.text);
-
-                          const rawCqwSize = Math.max(0.85, ((block.fontSizePt || 11) / (page.widthPt || 595)) * 100);
-                          const estCharsPerLine = Math.max(8, Math.floor(boxWidthPct / (rawCqwSize * 0.52)));
-                          const logicalLines = displayText.split('\n');
-                          let estLineCount = 0;
-                          for (const ln of logicalLines) {
-                            estLineCount += Math.max(1, Math.ceil(ln.length / estCharsPerLine));
-                          }
-                          const maxCqwForHeight = (boxHeightPct / Math.max(1, estLineCount)) * 1.05;
-                          const cqwSize = Math.min(rawCqwSize, Math.max(0.8, maxCqwForHeight));
-
-                          return (
-                            <div
-                              key={block.id}
-                              onClick={() => setSelectedBlockId(block.id)}
-                              role="button"
-                              tabIndex={0}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ' ') setSelectedBlockId(block.id);
-                              }}
-                              style={{
-                                top: `${block.ymin / 10}%`,
-                                left: `${block.xmin / 10}%`,
-                                width: `${boxWidthPct}%`,
-                                height: `${boxHeightPct}%`,
-                                fontFamily: fontEntry.cssFamily,
-                                fontWeight: block.fontWeight,
-                                fontStyle: block.fontStyle,
-                                textAlign: block.alignment,
-                                color: block.colorHex || '#1A1817',
-                                fontSize: `clamp(5px, ${cqwSize.toFixed(2)}cqw, 36px)`,
-                                lineHeight: 1.15,
-                                overflowWrap: 'anywhere',
-                                wordBreak: 'break-word',
-                              }}
-                              className={`absolute z-10 cursor-pointer rounded-xs transition-colors whitespace-pre-wrap overflow-hidden px-0.5 ${
-                                isSelected
-                                  ? 'bg-blue-500/15 ring-2 ring-blue-700 z-20'
-                                  : 'hover:bg-blue-500/10 hover:ring-1 hover:ring-blue-400/60'
-                              }`}
-                            >
-                              {displayText}
-                            </div>
-                          );
-                        })}
-                      </div>
+                      <button key={block.id} type="button" aria-pressed={isSelected}
+                        onClick={() => setSelectedBlockId(block.id)}
+                        className={`block w-full min-w-0 whitespace-pre-wrap select-text rounded px-1 leading-relaxed [overflow-wrap:anywhere] ${isSelected
+                          ? 'bg-blue-500/15 ring-2 ring-blue-700' : 'hover:bg-blue-500/10'}`}
+                        style={{
+                          fontFamily: FONT_MAP[key].cssFamily,
+                          fontSize: `clamp(1rem, ${Math.max(1, (block.fontSizePt || 11) / 12)}rem, 2rem)`,
+                          fontWeight: block.fontWeight,
+                          fontStyle: block.fontStyle,
+                          textAlign: block.alignment,
+                          color: block.colorHex || '#1A1817',
+                        }}>
+                        {cleanIndexLeaders(block.text)}
+                      </button>
                     );
-                  })()
+                  })
                 )}
+                {page.previewImageUrl && page.illustrations.map((illustration) => (
+                  <CroppedIllustration key={illustration.id}
+                    pageImageUrl={page.previewImageUrl!}
+                    {...illustration} />
+                ))}
               </div>
 
               {/* Word-Style Block Formatting, Merge, Line-Join & Position/Column Controls */}
@@ -1148,7 +1054,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
 
                   {/* Position & Column Width Nudge Row */}
                   <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100 text-xs">
-                    <span className="text-slate-500 font-medium">Posição e Coluna:</span>
+                    <span className="text-slate-500 font-medium">Posição no PDF:</span>
                     <button
                       type="button"
                       onClick={() =>
