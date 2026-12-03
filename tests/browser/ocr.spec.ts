@@ -172,3 +172,92 @@ test('retries an image from the list and recovers missing lines without duplicat
   await page.locator('input[type=file]').setInputFiles(filePath);
   await expect(actions('Imagem')).toBeVisible();
 });
+
+test('backs up, deletes and restores a saved review from Meus livros', async ({ page }, testInfo) => {
+  await page.goto('/');
+  const pdf = await PDFDocument.create();
+  pdf.addPage([240, 320]);
+  pdf.addPage([240, 320]);
+  const file = testInfo.outputPath('livro-para-revisar.pdf');
+  await writeFile(file, await pdf.save());
+  await page.locator('input[type=file][accept*="pdf"]').setInputFiles(file);
+  await page.getByRole('button', { name: 'Ler página', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Concluída · ações da página 1' })).toBeVisible();
+  await page.getByRole('button', { name: 'Meus livros', exact: true }).click();
+  await expect(page.getByText(/1 de 2 páginas com OCR.*1 pendentes/)).toBeVisible();
+  await page.getByRole('button', { name: 'Marcar revisão concluída' }).click();
+  await expect(page.getByText(/Revisão concluída/)).toBeVisible();
+
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Exportar revisão' }).click();
+  const backup = testInfo.outputPath('revisao.leitorocr.json');
+  await (await download).saveAs(backup);
+
+  await page.reload();
+  await page.getByRole('button', { name: 'Meus livros', exact: true }).click();
+  await expect(page.getByText(/Revisão concluída/)).toBeVisible();
+  await page.getByRole('button', { name: 'Apagar progresso', exact: true }).click();
+  await expect(page.getByText(/O PDF original/)).toBeVisible();
+  await page.getByRole('button', { name: 'Apagar revisões' }).click();
+  await expect(page.getByText(/Nenhum livro nesta biblioteca/)).toBeVisible();
+
+  await page.getByLabel('Arquivo de revisão').setInputFiles(backup);
+  await expect(page.getByText(/1 de 2 páginas com OCR.*Revisão concluída/)).toBeVisible();
+  await page.locator('input[type=file][accept*="pdf"]').setInputFiles(file);
+  await expect(page.getByText(/Revisão restaurada de 1 páginas/)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Concluída · ações da página 1' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Na fila · ações da página 2' })).toBeVisible();
+});
+
+test('reconnects to the Android OCR queue and imports its pages after resuming', async ({ page }, testInfo) => {
+  // The browser runner exercises the bridge contract with a persisted native-job stub.
+  await page.addInitScript(() => {
+    type MockJob = { documentId: string; runId: string; pages: number[]; font: string; language: string };
+    type State = { job: MockJob; running: boolean; count: number };
+    const key = 'test-background-state';
+    Object.assign(window, {
+      androidBridge: {},
+      Capacitor: {
+        PluginHeaders: [{ name: 'BackgroundOcr', methods: ['status', 'start', 'pause', 'append', 'clear']
+          .map((name) => ({ name, rtype: 'promise' })) }],
+        nativePromise: async (_plugin: string, method: string, options: { after?: number; job?: MockJob }) => {
+          const current = JSON.parse(localStorage.getItem(key) ?? 'null') as State | null;
+          const update = (state: State) => localStorage.setItem(key, JSON.stringify(state));
+          if (method === 'append') return;
+          if (method === 'start') {
+            if (options?.job) update({ job: options.job, running: true, count: 1 });
+            else if (current) update({ ...current, running: false, count: current.job.pages.length });
+            return;
+          }
+          if (method === 'clear') { localStorage.removeItem(key); return; }
+          if (!current) return {};
+          if (method === 'pause') { update({ ...current, running: false }); return; }
+          return { ...current.job, running: current.running, total: current.job.pages.length,
+            results: current.job.pages.slice(options?.after ?? 0, current.count).map((number) => ({
+              pageNumber: number, widthPt: 240, heightPt: 320, width: 240, height: 320,
+              hocr: `<p class="ocr_par"><span class="ocr_line" title="bbox 20 50 150 65"><span class="ocrx_word" title="x_wconf 95">Página nativa ${number}</span></span></p>`,
+            })) };
+        },
+      },
+    });
+  });
+  const pdf = await PDFDocument.create();
+  pdf.addPage([240, 320]);
+  pdf.addPage([240, 320]);
+  const file = testInfo.outputPath('ocr-em-segundo-plano.pdf');
+  await writeFile(file, await pdf.save());
+  await page.goto('/');
+  await page.locator('input[type=file][accept*="pdf"]').setInputFiles(file);
+  await page.getByRole('button', { name: 'Processar páginas pendentes' }).click();
+  await expect(page.getByRole('button', { name: 'Concluída · ações da página 1' })).toBeVisible();
+  await page.getByRole('button', { name: 'Pausar fila' }).click();
+  await page.reload();
+  await page.getByRole('button', { name: 'Meus livros', exact: true }).click();
+  await expect(page.getByText(/OCR em segundo plano · 1\/2 · Pausado/)).toBeVisible();
+  await page.getByRole('button', { name: 'Retomar OCR em segundo plano' }).click();
+  await expect(page.getByText(/2 de 2 páginas com OCR/)).toBeVisible();
+  await page.locator('input[type=file][accept*="pdf"]').setInputFiles(file);
+  await expect(page.getByText(/Revisão restaurada de 2 páginas/)).toBeVisible();
+  await page.getByRole('button', { name: 'Ordem de leitura' }).click();
+  await expect(page.getByRole('textbox').filter({ visible: true }).last()).toHaveValue('Página nativa 1');
+});

@@ -59,6 +59,7 @@ export interface PageOcrResult {
   previewImageUrl?: string;
   status: 'pending' | 'processing' | 'done' | 'error' | 'image';
   errorMessage?: string;
+  nativeRunId?: string;
 }
 
 export interface PdfDocumentMeta {

@@ -18,7 +18,9 @@ import {
 } from 'lucide-react';
 import { FONT_CATALOG, resolveFontKey } from './lib/fontCatalog';
 import { openLargePdfStream, renderPdfPageForOcr, type StreamedPdfHandle } from './lib/pdfStreamReader';
-import { readProgress, saveProgress } from './lib/ocrProgress';
+import { matchSavedBook, readProgress, rememberBook, saveProgress } from './lib/ocrProgress';
+import { backgroundAvailable, backgroundOcr, pageFromBackground, startBackgroundOcr, type BackgroundStatus } from './lib/backgroundOcr';
+import { SavedBooks } from './components/SavedBooks';
 import { recognizePage } from './lib/localOcr';
 import { addSearchableLayer } from './lib/preservePdf';
 import { shareExport, usesNativeExports } from './lib/saveExport';
@@ -40,7 +42,7 @@ import type {
   TextBlock,
 } from './types/ocr';
 
-type ActiveSection = 'studio' | 'fonts' | 'python' | 'export';
+type ActiveSection = 'studio' | 'books' | 'fonts' | 'python' | 'export';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -59,6 +61,10 @@ export default function App() {
   const [selectedPageNum, setSelectedPageNum] = useState<number>(1);
   const [isOpeningPdf, setIsOpeningPdf] = useState(false);
   const [progressNotice, setProgressNotice] = useState<string | null>(null);
+  const currentDocument = useRef<string | null>(null);
+  const [libraryRevision, setLibraryRevision] = useState(0);
+  const [nativeJob, setNativeJob] = useState<{ job: BackgroundStatus; completed: number }>();
+  const nativeCursor = useRef({ runId: '', offset: 0 });
   const [documentId, setDocumentId] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
 
@@ -78,6 +84,7 @@ export default function App() {
   const [rangeEnd, setRangeEnd] = useState<number>(1);
 
   // Processing queue state
+  const [preparingBackground, setPreparingBackground] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [queueError, setQueueError] = useState<string | null>(null);
@@ -139,8 +146,14 @@ export default function App() {
         totalPages: handle.totalPages,
       };
 
-      const id = JSON.stringify([file.name, file.size, file.lastModified, handle.pdfDoc.fingerprints]);
+      const fileId = JSON.stringify([file.name, file.size, file.lastModified, handle.pdfDoc.fingerprints]);
+      const id = await matchSavedBook(fileId).catch(() => fileId);
       const restored = await readProgress(id).catch(() => null);
+      if (restored) {
+        await rememberBook({ ...meta, id, reviewed: false }, true).catch(() => {
+          setProgressNotice('Não foi possível registrar o livro na biblioteca.');
+        });
+      }
       const initialPages: PageOcrResult[] = [];
       // Render page 1 immediately for instant visual feedback
       const firstRender = await renderPdfPageForOcr(handle.pdfDoc, 1, 180);
@@ -164,6 +177,7 @@ export default function App() {
 
       if (!isMountedRef.current) return;
       setDocMeta(meta);
+      currentDocument.current = id;
       setDocumentId(id);
       checkpointRef.current = restored ?? new Map();
       if (!restored) setProgressNotice('O armazenamento local está indisponível. Exporte seu trabalho antes de fechar.');
@@ -200,12 +214,90 @@ export default function App() {
     });
     if (!changed.length) return;
     for (const page of changed) saved.set(page.pageNumber, { ...page, previewImageUrl: undefined });
-    void saveProgress(documentId, changed).catch(() => {
+    void saveProgress(documentId, changed).then(() => setLibraryRevision((value) => value + 1)).catch(() => {
       if (checkpointRef.current === saved) {
         setProgressNotice('Falha ao guardar a revisão. Exporte seu trabalho antes de fechar.');
       }
     });
   }, [documentId, pages]);
+
+  useEffect(() => {
+    if (!backgroundAvailable) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const check = async () => {
+      try {
+        let job = await backgroundOcr.status({ after: nativeCursor.current.offset });
+        if (!active) return;
+        if (!job.documentId) {
+          nativeCursor.current = { runId: '', offset: 0 };
+          setNativeJob(undefined);
+          return;
+        }
+        if (job.runId !== nativeCursor.current.runId) {
+          nativeCursor.current = { runId: job.runId, offset: 0 };
+          job = await backgroundOcr.status({ after: 0 });
+        }
+        const id = job.documentId;
+        if (!active || !id) return;
+        if (job.results.length) {
+          const stored = await readProgress(id);
+          const imported = job.results.map((page) => pageFromBackground(page, job))
+            .filter((page) => stored.get(page.pageNumber)?.nativeRunId !== job.runId)
+            .map((page) => ({ ...page, illustrations: stored.get(page.pageNumber)?.illustrations ?? [] }));
+          await saveProgress(id, imported);
+          if (!active) return;
+          nativeCursor.current.offset += job.results.length;
+          if (imported.length) {
+            setLibraryRevision((value) => value + 1);
+            if (currentDocument.current === id) {
+              const updates = new Map(imported.map((page) => [page.pageNumber, page]));
+              for (const page of imported) checkpointRef.current.set(page.pageNumber, page);
+              setPages((previous) => previous.map((page) => {
+                const update = updates.get(page.pageNumber);
+                if (!update) return page;
+                return { ...update, illustrations: page.illustrations,
+                  previewImageUrl: page.previewImageUrl };
+              }));
+            }
+          }
+        }
+        const completed = nativeCursor.current.offset;
+        if (!job.running && completed === job.total) {
+          await backgroundOcr.clear({ documentId: id });
+          setNativeJob(undefined);
+        } else setNativeJob({ job, completed });
+        if (currentDocument.current === id) {
+          setIsRunning(job.running);
+          setIsPaused(!job.running && completed < job.total);
+          if (job.error) setQueueError(job.error);
+        }
+      } catch (error) {
+        if (active) setQueueError(error instanceof Error ? error.message : 'Falha ao recuperar o OCR em segundo plano.');
+      } finally {
+        if (active) timer = setTimeout(() => void check(), 1200);
+      }
+    };
+    void check();
+    return () => { active = false; clearTimeout(timer); };
+  }, []);
+
+  const forgetSavedBook = async (id: string) => {
+    if (backgroundAvailable) {
+      const job = await backgroundOcr.status({ after: 0 });
+      if (job.documentId === id) await backgroundOcr.clear({ documentId: id });
+    }
+    if (currentDocument.current === id) {
+      currentDocument.current = null;
+      setDocumentId(null);
+      setDocMeta(null);
+      setPages([]);
+      setIsPaused(false);
+      sourceFileRef.current = null;
+      pdfHandleRef.current?.cleanup();
+      pdfHandleRef.current = null;
+    }
+  };
 
   const handleLoadSample = useCallback(async () => {
     setIsOpeningPdf(true);
@@ -361,12 +453,36 @@ export default function App() {
 
   const runPageQueue = useCallback(
     async (pageNumbers: number[]) => {
-      if (!docMeta || isReadingRegion || isRunning || pages.some((page) => page.status === 'processing') || pageNumbers.length === 0) return;
+      if (!docMeta || isReadingRegion || isRunning || pages.some((page) => page.status === 'processing')) return;
+      const resumable = backgroundAvailable && nativeJob?.job.documentId === documentId;
+      if (!pageNumbers.length && !resumable) return;
 
       pauseRequestedRef.current = false;
       setIsPaused(false);
       setIsRunning(true);
       setQueueError(null);
+
+      if (backgroundAvailable && documentId && sourceFileRef.current) {
+        setPreparingBackground(true);
+        try {
+          const current = await backgroundOcr.status({ after: 0 });
+          if (current.documentId === documentId && !current.running) {
+            await backgroundOcr.start();
+          } else if (current.documentId) {
+            throw new Error('Há outro trabalho Android salvo. Consulte Meus livros.');
+          } else {
+            const enhance = precisionMode === 'heavy' || precisionMode === 'balanced';
+            await startBackgroundOcr(documentId, sourceFileRef.current, pageNumbers, languageMode,
+              resolveFontKey(fontHint), enhance ? 360 : precisionMode === 'maximum' ? Math.max(260, targetDpi) : targetDpi, enhance);
+          }
+        } catch (error) {
+          setIsRunning(false);
+          setQueueError(error instanceof Error ? error.message : 'Não foi possível iniciar o OCR em segundo plano.');
+        } finally {
+          setPreparingBackground(false);
+        }
+        return;
+      }
 
       let cursor = 0;
 
@@ -389,14 +505,14 @@ export default function App() {
         }
       }
     },
-    [docMeta, isReadingRegion, isRunning, pages, processSinglePage],
+    [docMeta, documentId, isReadingRegion, isRunning, pages, processSinglePage, precisionMode, languageMode, fontHint, targetDpi, nativeJob],
   );
 
   const handleStartOcr = useCallback(async () => {
     if (!docMeta) return;
     const start = Math.max(1, Math.min(rangeStart, docMeta.totalPages));
     const end = Math.max(start, Math.min(rangeEnd, docMeta.totalPages));
-    if (isPaused && pendingQueueRef.current.length) {
+    if (isPaused && (backgroundAvailable || pendingQueueRef.current.length)) {
       await runPageQueue(pendingQueueRef.current);
       return;
     }
@@ -413,6 +529,9 @@ export default function App() {
   }, [pages, runPageQueue]);
 
   const handlePauseOcr = () => {
+    if (backgroundAvailable) {
+      void backgroundOcr.pause().catch((error: Error) => setQueueError(error.message));
+    }
     pauseRequestedRef.current = true;
     setIsPaused(true);
   };
@@ -662,6 +781,10 @@ export default function App() {
           >
             Estúdio OCR
           </button>
+          <button type="button" onClick={() => setActiveSection('books')}
+            className={activeSection === 'books' ? 'font-semibold text-blue-700' : 'hover:text-slate-900'}>
+            Meus livros
+          </button>
           <button
             type="button"
             onClick={() => setActiveSection('fonts')}
@@ -716,6 +839,7 @@ export default function App() {
         {(
           [
             ['studio', 'Estúdio OCR'],
+            ['books', 'Meus livros'],
             ['fonts', 'Catálogo Tipográfico'],
             ['python', 'Script Python'],
             ['export', 'Exportação'],
@@ -863,6 +987,23 @@ export default function App() {
         </main>
       )}
 
+      {activeSection === 'books' && (
+        <main className="flex-1 overflow-y-auto">
+          {nativeJob && (
+            <div className="mx-auto flex max-w-3xl flex-wrap items-center gap-3 px-4 pt-5 text-sm">
+              <p role="status">OCR em segundo plano · {nativeJob.completed}/{nativeJob.job.total} · {nativeJob.job.running ? 'Em execução' : 'Pausado'}</p>
+              <button type="button" className="min-h-10 rounded border px-3" onClick={() => {
+                const action = nativeJob.job.running ? backgroundOcr.pause() : backgroundOcr.start();
+                void action.catch((error: Error) => setQueueError(error.message));
+              }}>{nativeJob.job.running ? 'Pausar OCR' : 'Retomar OCR em segundo plano'}</button>
+              {(queueError || nativeJob.job.error) && <p role="alert">{nativeJob.job.error || queueError}</p>}
+            </div>
+          )}
+          <SavedBooks busy={busy || !!nativeJob?.job.running} revision={libraryRevision}
+            onOpen={() => fileInputRef.current?.click()} onDownload={triggerDownload} onForget={forgetSavedBook} />
+        </main>
+      )}
+
       {activeSection === 'studio' && (
         <main className="flex-1 flex flex-col lg:flex-row min-h-0 lg:overflow-hidden">
           {/* Left Workspace Sidebar (280px) */}
@@ -1002,7 +1143,7 @@ export default function App() {
                   {!isRunning ? (
                     <button
                       type="button"
-                      disabled={busy || !pages.some((page) => page.status === 'pending')}
+                      disabled={busy || (!isPaused && !pages.some((page) => page.status === 'pending'))}
                       onClick={() => void handleStartOcr()}
                       className="w-full h-10 px-4 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors inline-flex items-center justify-center gap-2"
                     >
@@ -1012,11 +1153,12 @@ export default function App() {
                   ) : (
                     <button
                       type="button"
+                      disabled={preparingBackground}
                       onClick={handlePauseOcr}
                       className="w-full h-10 px-4 text-xs font-medium text-slate-900 bg-amber-100 border border-amber-300 rounded-lg hover:bg-amber-200 transition-colors inline-flex items-center justify-center gap-2"
                     >
                       <Pause className="w-3.5 h-3.5" />
-                      Pausar Fila
+                      {preparingBackground ? 'Preparando PDF para segundo plano…' : 'Pausar fila'}
                     </button>
                   )}
 

@@ -19,6 +19,10 @@ apply from: "variables.gradle"
 
 allprojects {
     repositories {
+        maven {
+            url = uri('https://jitpack.io')
+            content { includeGroup 'cz.adaptech.tesseract4android' }
+        }
         google()
         mavenCentral()
     }
