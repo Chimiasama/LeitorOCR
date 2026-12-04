@@ -1,0 +1,15 @@
+# OCR visual local no Windows
+
+O LeitorOCR inclui o motor llama.cpp para Windows x64. Para ativar a leitura visual, baixe um modelo multimodal GGUF e seu projetor visual GGUF na mesma pasta. O motor roda no próprio PC e os documentos ficam no dispositivo.
+
+Por padrão, o Estúdio OCR usa o Tesseract. No Estúdio, abra **Configurar IA visual** para apontar para o modelo. Nas ações da página, use **Marcar para revisão visual** e depois **Revisar marcadas com IA**. Abra **Revisão visual** na página para comparar as linhas e aplicar ou descartar sugestões. O OCR original é alterado à medida que você aplica cada sugestão.
+
+## Configuração
+
+1. Crie uma pasta para o modelo, por exemplo `D:\Modelos\LeitorOCR\Qwen3-VL-8B`.
+2. Baixe `Qwen3VL-8B-Instruct-Q4_K_M.gguf` e `mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf` da [página oficial do Qwen3-VL 8B GGUF](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF/tree/main). Reserve cerca de 6 GB livres. Há uma [variante 2B](https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF/tree/main) para testar com cerca de 1,6 GB. Use o projetor da mesma variante.
+3. No LeitorOCR, abra **Configurar IA visual** e clique em **Escolher pasta do modelo**. Para que o modelo faça a leitura principal, selecione **IA visual local (leitura direta)** no seletor de motor. Deixe nessa pasta apenas o par de arquivos GGUF que quer usar.
+4. Abra um PDF, marque um intervalo e inicie o OCR. O modo experimental processa uma página por vez e carrega o modelo para cada leitura. Mede primeiro num intervalo curto no teu PC.
+5. Se o motor apresentar erro ao usar a placa de vídeo, teste **Usar apenas o processador**. Uma mensagem de DLL ausente pode indicar que falta o [Microsoft Visual C++ Redistributable x64](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
+
+A leitura visual também responde à leitura detalhada e ao OCR de áreas marcadas. Quando a transcrição tem poucos caracteres, o modelo faz uma segunda conferência para distinguir escrita de objetos da ilustração. Páginas identificadas como ilustrações mantêm a imagem, e um número de página reconhecido pode entrar na camada de texto invisível. Para manter a aparência do scan, escolha **PDF pesquisável**. Revise a ordem, os nomes e as caixas propostas antes da exportação. A opção **Tesseract** fica disponível para comparar resultados na mesma edição de desktop.

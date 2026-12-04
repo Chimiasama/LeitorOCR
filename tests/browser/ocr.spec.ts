@@ -72,6 +72,12 @@ test('processes a scan without external services, reviews page 12 and exports PD
   expect(compact.getPageCount()).toBe(13);
 
   await page.getByRole('button', { name: 'Estúdio OCR', exact: true }).click();
+  const inlineEditor = page.getByRole('region', { name: 'Texto reconhecido da página' })
+    .getByRole('textbox', { name: 'Editar bloco 1', exact: true });
+  const original = await inlineEditor.inputValue();
+  await inlineEditor.press('Control+a');
+  await page.keyboard.insertText(`PRIMEIRO corrigido.\n${original}`);
+  await expect(inlineEditor).toHaveValue(/^PRIMEIRO corrigido\./);
   await page.getByRole('button', { name: 'Ordem de leitura' }).click();
   await page.getByRole('button', { name: 'Subir bloco 2' }).click();
   await page.getByRole('button', { name: 'Exportar PDF e texto' }).click();
@@ -82,7 +88,7 @@ test('processes a scan without external services, reviews page 12 and exports PD
   await expect(page.getByText('Revisão restaurada de 1 páginas neste dispositivo.')).toBeVisible();
   await page.getByRole('button', { name: 'Exportar PDF e texto' }).click();
   const restored = (await download(/baixar.*txt/i)).toString();
-  expect(restored).toMatch(/SEGUNDO[\s\S]*PRIMEIRO[\s\S]*TERCEIRO/);
+  expect(restored).toMatch(/SEGUNDO[\s\S]*PRIMEIRO corrigido\.[\s\S]*TERCEIRO/);
   expect(externalRequests).toEqual([]);
 });
 
@@ -318,7 +324,7 @@ test('fits the phone viewport and keeps text readable even when older OCR boxes 
   await page.locator('input[type=file][accept*="pdf"]').setInputFiles(file);
   await page.getByRole('button', { name: 'Pág. 001' }).waitFor();
   await page.evaluate(() => new Promise<void>((resolve, reject) => {
-    const request = indexedDB.open('leitorocr-progress', 2);
+    const request = indexedDB.open('leitorocr-progress');
     request.onerror = () => reject(request.error);
     request.onsuccess = () => {
       const db = request.result;
@@ -346,7 +352,7 @@ test('fits the phone viewport and keeps text readable even when older OCR boxes 
   await page.reload();
   await page.locator('input[type=file][accept*="pdf"]').setInputFiles(file);
   const panel = page.getByLabel('Texto reconhecido da página');
-  const blocks = panel.getByRole('button');
+  const blocks = panel.getByRole('textbox');
   await expect(blocks).toHaveCount(2);
   const assertFits = async () => {
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(await page.evaluate(() => window.innerWidth));

@@ -14,3 +14,10 @@ coverage/
 /test-results/
 /playwright-report/
 __pycache__/
+
+/installers/
+
+/.translation-cache/
+
+/.vision-engine-cache/
+/desktop/.vision-engine/

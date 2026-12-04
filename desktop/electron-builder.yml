@@ -1,0 +1,29 @@
+appId: com.chimiasama.leitorocr.desktop
+productName: LeitorOCR
+directories:
+  output: installers
+files:
+  - dist/**
+  - desktop/main.cjs
+  - desktop/preload.cjs
+  - desktop/vision-ocr.cjs
+  - '!node_modules/**'
+extraResources:
+  - from: desktop/.vision-engine
+    to: vision-engine
+extraMetadata:
+  name: leitorocr
+  main: desktop/main.cjs
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+  signAndEditExecutable: false
+  artifactName: LeitorOCR-Setup-${arch}.${ext}
+nsis:
+  oneClick: false
+  perMachine: false
+  script: desktop/installer.nsi
+  installerLanguages: [pt_BR]
+  language: "1046"
+  differentialPackage: false

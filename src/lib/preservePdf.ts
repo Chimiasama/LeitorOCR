@@ -17,7 +17,7 @@ export async function addSearchableLayer(
   for (const [index, output] of outputPages.entries()) {
     onProgress(index + 1, outputPages.length);
     const data = pages[index];
-    if (data?.status !== 'done' || !data.textBlocks.length) continue;
+    if (!data || (data.status !== 'done' && !(data.status === 'image' && data.imageTextLayer)) || !data.textBlocks.length) continue;
     const page = await pdfProxy.getPage(index + 1);
     const viewport = page.getViewport({ scale: 1 });
     const point = (x: number, y: number) => viewport.convertToPdfPoint(

@@ -35,6 +35,9 @@ export interface TextBlock {
   fontKey: FontKey;
   fontWeight: 'normal' | 'bold';
   fontStyle: 'normal' | 'italic';
+  underline?: boolean;
+  strikethrough?: boolean;
+  sourceBox?: NormalizedBox;
   alignment: 'left' | 'center' | 'right' | 'justify';
   fontSizePt: number;
   colorHex: string;
@@ -52,6 +55,8 @@ export interface OcrSelection {
   polygon?: ReadonlyArray<{ x: number; y: number }>;
 }
 
+export type VisualReview = { state: 'marked' | 'ready' | 'error'; candidates?: TextBlock[]; error?: string };
+
 export interface PageOcrResult {
   pageNumber: number;
   widthPt: number;
@@ -65,6 +70,9 @@ export interface PageOcrResult {
   status: 'pending' | 'processing' | 'done' | 'error' | 'image';
   errorMessage?: string;
   nativeRunId?: string;
+  ocrEngine?: 'vision' | 'classic';
+  imageTextLayer?: boolean;
+  visualReview?: VisualReview;
 }
 
 export interface PdfDocumentMeta {

@@ -333,7 +333,7 @@ export async function buildFaithfulPdf({
         canvas.width = 0;
         canvas.height = 0;
       }
-      if (pageData.status === 'done' && mode === 'searchable-overlay') {
+      if ((pageData.status === 'done' && mode === 'searchable-overlay') || (pageData.status === 'image' && pageData.imageTextLayer)) {
         drawSearchablePage(pdfPage, fallbackFont, normalizedBlocks, (x, y) => [
           x * widthPt / 1000, heightPt - y * heightPt / 1000,
         ]);
@@ -449,6 +449,16 @@ export async function buildFaithfulPdf({
           color: textColor,
           opacity,
         });
+        for (const offset of [block.underline ? -0.12 : null, block.strikethrough ? 0.3 : null]) {
+          if (offset === null) continue;
+          const y = yPos + offset * drawSize;
+          pdfPage.drawLine({
+            start: { x: drawX, y },
+            end: { x: drawX + lineWidth, y },
+            thickness: Math.max(0.4, drawSize / 18),
+            color: textColor,
+          });
+        }
       }
     }
   }

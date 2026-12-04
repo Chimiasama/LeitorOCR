@@ -24,19 +24,28 @@ import {
   RefreshCw,
   ScanText,
   Square,
+  Strikethrough,
+  Underline,
+  Undo2,
   Trash2,
   Type as TypeIcon,
   WrapText,
   Zap,
 } from 'lucide-react';
 import { FONT_CATALOG, FONT_MAP, resolveFontKey } from '../lib/fontCatalog';
-import { cleanIndexLeaders } from '../lib/layoutNormalizer';
 import { CroppedIllustration } from './CroppedIllustration';
 import type { FontKey, IllustrationRegion, NormalizedBox, OcrSelection, PageOcrResult, TextBlock } from '../types/ocr';
 
 export type InspectorView = 'split' | 'word-doc' | 'text-blocks';
 
 interface PageInspectorProps {
+  headerAction?: React.ReactNode;
+  translation?: {
+    toolbar: React.ReactNode;
+    sources: Record<string, string>;
+    changed: ReadonlySet<string>;
+    onAcceptSource: (id: string) => void;
+  };
   viewMode: InspectorView;
   setViewMode: (view: InspectorView) => void;
   previousPage?: number;
@@ -46,25 +55,67 @@ interface PageInspectorProps {
   page: PageOcrResult;
   queueBusy: boolean;
   globalFontOverride: FontKey | 'auto';
-  onUpdateTextBlock: (pageNumber: number, blockId: string, patch: Partial<TextBlock>) => void;
-  onAddTextBlock: (pageNumber: number, block: TextBlock) => void;
-  onDeleteTextBlock: (pageNumber: number, blockId: string) => void;
+  onUpdateTextBlock: (pageNumber: number, blockId: string, patch: Partial<TextBlock>, typing?: boolean) => void;
+  onEndTextEdit?: () => void;
+  undoCount?: number;
+  onUndo?: () => void;
+  onStartPendingOcr?: () => void;
+  onAddTextBlock?: (pageNumber: number, block: TextBlock) => void;
+  onDeleteTextBlock?: (pageNumber: number, blockId: string) => void;
   onReplacePageBlocks: (pageNumber: number, blocks: TextBlock[]) => void;
-  onAddIllustration: (pageNumber: number, ill: IllustrationRegion) => void;
-  onDeleteIllustration: (pageNumber: number, illId: string) => void;
-  onOcrCropRegions: (pageNumber: number, selections: OcrSelection[]) => Promise<{
+  onMarkImagePage?: (pageNumber: number) => void;
+  onAddIllustration?: (pageNumber: number, ill: IllustrationRegion) => void;
+  onDeleteIllustration?: (pageNumber: number, illId: string) => void;
+  onOcrCropRegions?: (pageNumber: number, selections: OcrSelection[]) => Promise<{
     added: number;
     duplicates: number;
     failed: { selection: OcrSelection; message: string }[];
   }>;
-  onReprocessPage: (pageNumber: number) => void;
-  onHeavyReprocessPage: (pageNumber: number) => void;
+  onReprocessPage?: (pageNumber: number) => void;
+  onHeavyReprocessPage?: (pageNumber: number) => void;
 }
 
 type PointerTool = 'inspect' | 'rect' | 'lasso';
 
+function boxStyle({ xmin, xmax, ymin, ymax }: NormalizedBox): React.CSSProperties {
+  return { left: `${xmin / 10}%`, top: `${ymin / 10}%`, width: `${(xmax - xmin) / 10}%`, height: `${(ymax - ymin) / 10}%` };
+}
+
+const resizeHandles = [
+  ['nw', 'canto superior esquerdo', 'left-0 top-0 cursor-nwse-resize'],
+  ['n', 'borda superior', 'left-1/2 top-0 cursor-ns-resize'],
+  ['ne', 'canto superior direito', 'left-full top-0 cursor-nesw-resize'],
+  ['e', 'borda direita', 'left-full top-1/2 cursor-ew-resize'],
+  ['se', 'canto inferior direito', 'left-full top-full cursor-nwse-resize'],
+  ['s', 'borda inferior', 'left-1/2 top-full cursor-ns-resize'],
+  ['sw', 'canto inferior esquerdo', 'left-0 top-full cursor-nesw-resize'],
+  ['w', 'borda esquerda', 'left-0 top-1/2 cursor-ew-resize'],
+] as const;
+
+type BoxHandle = 'move' | (typeof resizeHandles)[number][0];
+
+function dragBox(box: NormalizedBox, handle: BoxHandle, dx: number, dy: number): NormalizedBox {
+  const { xmin, xmax, ymin, ymax } = box;
+  const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
+  if (handle === 'move') {
+    const x = clamp(dx, -xmin, 1000 - xmax);
+    const y = clamp(dy, -ymin, 1000 - ymax);
+    return { xmin: xmin + x, xmax: xmax + x, ymin: ymin + y, ymax: ymax + y };
+  }
+  const width = Math.min(10, xmax - xmin);
+  const height = Math.min(10, ymax - ymin);
+  return {
+    xmin: handle.includes('w') ? clamp(xmin + dx, 0, xmax - width) : xmin,
+    xmax: handle.includes('e') ? clamp(xmax + dx, xmin + width, 1000) : xmax,
+    ymin: handle.includes('n') ? clamp(ymin + dy, 0, ymax - height) : ymin,
+    ymax: handle.includes('s') ? clamp(ymax + dy, ymin + height, 1000) : ymax,
+  };
+}
+
 export const PageInspector: React.FC<PageInspectorProps> = ({
   page,
+  headerAction,
+  translation,
   viewMode,
   setViewMode,
   previousPage,
@@ -74,9 +125,14 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   queueBusy,
   globalFontOverride,
   onUpdateTextBlock,
+  onEndTextEdit,
+  undoCount = 0,
+  onUndo,
+  onStartPendingOcr,
   onAddTextBlock,
   onDeleteTextBlock,
   onReplacePageBlocks,
+  onMarkImagePage,
   onAddIllustration,
   onDeleteIllustration,
   onOcrCropRegions,
@@ -84,6 +140,11 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   onHeavyReprocessPage,
 }) => {
   const [showOverlayBoxes, setShowOverlayBoxes] = useState(true);
+  const [showPageText, setShowPageText] = useState(false);
+  const blockDrag = useRef<{
+    block: TextBlock; handle: BoxHandle; pointerId: number; x: number; y: number; width: number; height: number;
+  } | null>(null);
+  const [draftBox, setDraftBox] = useState<{ id: string; box: NormalizedBox } | null>(null);
   const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
   const [pointerTool, setPointerTool] = useState<PointerTool>('inspect');
 
@@ -124,6 +185,22 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
     [reordered[index], reordered[neighbor]] = [reordered[neighbor], reordered[index]];
     onReplacePageBlocks(page.pageNumber, reordered);
   };
+  const resizeBlock = (block: TextBlock, { xmin, xmax, ymin, ymax }: NormalizedBox) => {
+    const scaleX = (xmax - xmin) / Math.max(1, block.xmax - block.xmin);
+    const scaleY = (ymax - ymin) / Math.max(1, block.ymax - block.ymin);
+    const lines = block.lines?.map((line) => ({
+      ...line,
+      xmin: xmin + (line.xmin - block.xmin) * scaleX,
+      xmax: xmin + (line.xmax - block.xmin) * scaleX,
+      ymin: ymin + (line.ymin - block.ymin) * scaleY,
+      ymax: ymin + (line.ymax - block.ymin) * scaleY,
+    }));
+    const sourceBox = block.sourceBox ?? { xmin: block.xmin, xmax: block.xmax, ymin: block.ymin, ymax: block.ymax };
+    onUpdateTextBlock(page.pageNumber, block.id, { xmin, xmax, ymin, ymax, lines, sourceBox });
+  };
+  const placeBlockInColumn = (block: TextBlock, xmin: number, xmax: number) => {
+    resizeBlock(block, { ...block, xmin, xmax });
+  };
   const selectedBlockIndex = normalizedBlocks.findIndex((b) => b.id === selectedBlockId);
   const selectedBlock = selectedBlockIndex >= 0 ? normalizedBlocks[selectedBlockIndex] : null;
   const nextBlock =
@@ -150,6 +227,29 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
     return { x, y };
   };
 
+  const startBlockDrag = (event: React.PointerEvent<HTMLElement>, block: TextBlock, handle: BoxHandle) => {
+    if (event.pointerType !== 'mouse' || event.button !== 0 || !event.isPrimary || queueBusy) return;
+    const bounds = scanContainerRef.current?.getBoundingClientRect();
+    if (!bounds?.width || !bounds.height) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    blockDrag.current = {
+      block, handle, pointerId: event.pointerId, x: event.clientX, y: event.clientY,
+      width: bounds.width, height: bounds.height,
+    };
+    setSelectedBlockId(block.id);
+  };
+
+  const readBlockDrag = (event: React.PointerEvent<HTMLDivElement>) => {
+    const drag = blockDrag.current;
+    if (!drag || drag.pointerId !== event.pointerId) return null;
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    if (!draftBox && Math.hypot(dx, dy) < 3) return null;
+    return { id: drag.block.id, box: dragBox(drag.block, drag.handle, dx * 1000 / drag.width, dy * 1000 / drag.height) };
+  };
+
+  const displayedBox = (block: TextBlock) => draftBox?.id === block.id ? draftBox.box : block;
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!e.isPrimary || pointerTool === 'inspect' || !page.previewImageUrl || queueBusy || isReadingCrop || isDrawing) return;
     const pt = getNormalizedPoint(e);
@@ -166,6 +266,11 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (blockDrag.current?.pointerId === e.pointerId) {
+      const next = readBlockDrag(e);
+      if (next) setDraftBox(next);
+      return;
+    }
     if (!e.isPrimary || !isDrawing || !startPt) return;
     const pt = getNormalizedPoint(e);
     if (!pt) return;
@@ -202,6 +307,15 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = blockDrag.current;
+    if (drag?.pointerId === e.pointerId) {
+      const next = e.type === 'pointerup' && readBlockDrag(e);
+      blockDrag.current = null;
+      setDraftBox(null);
+      const current = normalizedBlocks.find(({ id }) => id === drag.block.id);
+      if (next && current && !queueBusy) resizeBlock(current, next.box);
+      return;
+    }
     if (!e.isPrimary || !isDrawing) return;
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
@@ -230,7 +344,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   };
 
   const handleRunCropOcr = async () => {
-    if (!selections.length || queueBusy || isReadingCrop) return;
+    if (!selections.length || queueBusy || isReadingCrop || !onOcrCropRegions) return;
     setCropNotice(null);
     setIsReadingCrop(true);
     try {
@@ -258,7 +372,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
       kind: 'drawing',
       ...selections[0].box,
     };
-    onAddIllustration(page.pageNumber, ill);
+    onAddIllustration?.(page.pageNumber, ill);
     clearSelection();
     setPointerTool('inspect');
   };
@@ -267,7 +381,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
     const targetBox = box ?? { ymin: 120, xmin: 80, ymax: 220, xmax: 920 };
     const newBlock: TextBlock = {
       id: `blk-manual-${Date.now()}`,
-      text: 'Digite o texto corrigido aqui...',
+      text: '',
       role: 'body',
       fontKey: resolveFontKey(page.dominantFontFamily),
       fontWeight: 'normal',
@@ -278,7 +392,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
       ...targetBox,
       confidence: 100,
     };
-    onAddTextBlock(page.pageNumber, newBlock);
+    onAddTextBlock?.(page.pageNumber, newBlock);
     setSelectedBlockId(newBlock.id);
     clearSelection();
     setPointerTool('inspect');
@@ -374,59 +488,134 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
     onSelectPage(pageNumber);
   };
 
+  const shortcutsBlocked = queueBusy || isDrawing || isReadingCrop || !!draftBox;
+  const undo = () => {
+    if (!onUndo || !undoCount || shortcutsBlocked) return;
+    if (wordDraftText !== appliedWordDraft.current || selections.length) {
+      if (!window.confirm('Há alterações ou marcações em andamento. Desfazer a última edição salva?')) return;
+    }
+    onUndo();
+  };
+
+  useEffect(() => {
+    const handleShortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat || event.isComposing || shortcutsBlocked || blockDrag.current) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select'))) return;
+      if (event.altKey || event.metaKey) return;
+
+      const key = event.key.toLowerCase();
+      if (event.ctrlKey && !event.shiftKey && key === 'z' && undoCount) {
+        event.preventDefault();
+        undo();
+      } else if (!event.ctrlKey && event.shiftKey) {
+        if (key === 'q' && page.previewImageUrl) {
+          event.preventDefault();
+          setViewMode('split');
+          setPointerTool(pointerTool === 'rect' ? 'inspect' : 'rect');
+        } else if (key === 'r' && onReprocessPage) {
+          event.preventDefault();
+          onReprocessPage(page.pageNumber);
+        } else if (key === 'p' && onStartPendingOcr) {
+          event.preventDefault();
+          onStartPendingOcr();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleShortcut);
+    return () => window.removeEventListener('keydown', handleShortcut);
+  });
+
   return (
-    <div className="flex min-h-0 min-w-0 w-full flex-col lg:h-full">
-      <div className="sticky top-0 z-20 shrink-0 border-b border-slate-200 bg-white px-4 py-2 shadow-sm">
-        <nav aria-label="Navegação da revisão" className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2">
-          <button type="button" onClick={() => navigate(previousPage)}
-            disabled={previousPage === undefined || isDrawing || isReadingCrop}
-            aria-label={errorsOnly ? 'Página anterior com erro' : 'Página anterior'}
-            className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-slate-200 px-2 text-xs font-medium disabled:opacity-40">
-            <ArrowLeft className="h-4 w-4" /> Voltar
-          </button>
-          <div className="min-w-0 text-center" aria-live="polite">
-            <p className="text-sm font-semibold text-slate-900">Página {page.pageNumber}</p>
-            {errorsOnly && <p className="text-xs text-blue-700">Só erros</p>}
-            <p className="text-xs text-slate-600">
-              {page.status === 'done' ? `${page.textBlocks.length} blocos${avgConfidence === null ? '' : ` · ${avgConfidence}% de confiança`}`
-                : page.status === 'processing' ? 'Reconhecendo texto…'
-                : page.status === 'error' ? 'Falha na leitura' : page.status === 'image' ? 'Página com imagem' : 'Aguardando OCR'}
-            </p>
-          </div>
-          <button type="button" onClick={() => navigate(nextPage)}
-            disabled={nextPage === undefined || isDrawing || isReadingCrop}
-            aria-label={errorsOnly ? 'Próxima página com erro' : 'Próxima página'}
-            className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-slate-200 px-2 text-xs font-medium disabled:opacity-40">
-            Avançar <ArrowRight className="h-4 w-4" />
-          </button>
-        </nav>
-        <div className="mt-2 flex flex-wrap gap-2">
-            <button type="button" disabled={queueBusy || !page.previewImageUrl}
-              onClick={() => { setViewMode('split'); setPointerTool(pointerTool === 'inspect' || viewMode !== 'split' ? 'rect' : 'inspect'); }}
-              className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium disabled:opacity-50">
-              <ScanText className="h-3.5 w-3.5" /> {viewMode === 'split' && pointerTool !== 'inspect' ? 'Mover página' : 'Recuperar trecho'}
+    <div className="flex min-h-0 min-w-0 w-full flex-col lg:h-full" onKeyDown={(event) => {
+      if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (event.key === 'PageUp' || event.key === 'PageDown') {
+        event.preventDefault();
+        navigate(event.key === 'PageUp' ? previousPage : nextPage);
+      }
+    }}>
+      <div className="sticky top-0 z-20 shrink-0 border-b border-slate-200 bg-white px-3 py-1.5 shadow-sm">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+          <nav aria-label="Navegação da revisão" className="grid w-full grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 lg:flex lg:w-auto">
+            <button type="button" onClick={() => navigate(previousPage)}
+              disabled={previousPage === undefined || isDrawing || isReadingCrop}
+              aria-label={errorsOnly ? 'Página anterior com erro' : 'Página anterior'}
+              className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-slate-200 px-2 text-xs font-medium disabled:opacity-40">
+              <ArrowLeft className="h-4 w-4" /> Voltar
             </button>
-            <button type="button" disabled={queueBusy} onClick={() => onReprocessPage(page.pageNumber)}
-              className="inline-flex min-h-10 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium disabled:opacity-50">
-              <RefreshCw className="h-3.5 w-3.5" /> {page.status === 'pending' ? 'Ler página' : 'Reprocessar'}
+            <div className="min-w-0 text-center lg:px-2" aria-live="polite">
+              <p className="text-sm font-semibold text-slate-900">Página {page.pageNumber}</p>
+              {errorsOnly && <p className="text-xs text-blue-700">Só erros</p>}
+              <p className="text-xs text-slate-600">
+                {page.status === 'done' ? `${page.textBlocks.length} blocos${translation || page.ocrEngine === 'vision' || avgConfidence === null ? '' : ` · ${avgConfidence}% de confiança`}`
+                  : page.status === 'processing' ? 'Reconhecendo texto…'
+                  : page.status === 'error' ? 'Falha na leitura' : page.status === 'image' ? 'Página com imagem' : 'Aguardando OCR'}
+              </p>
+            </div>
+            <button type="button" onClick={() => navigate(nextPage)}
+              disabled={nextPage === undefined || isDrawing || isReadingCrop}
+              aria-label={errorsOnly ? 'Próxima página com erro' : 'Próxima página'}
+              className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-slate-200 px-2 text-xs font-medium disabled:opacity-40">
+              Avançar <ArrowRight className="h-4 w-4" />
             </button>
-            <button type="button" disabled={queueBusy} onClick={() => onHeavyReprocessPage(page.pageNumber)}
-              className="inline-flex min-h-10 items-center gap-1.5 rounded-lg bg-blue-700 px-3 text-xs font-medium text-white disabled:opacity-50">
-              <Zap className="h-3.5 w-3.5" /> Leitura detalhada
-            </button>
+          </nav>
+          {!translation && <div className="flex flex-wrap items-center gap-1.5">
+              <button type="button" disabled={queueBusy || !page.previewImageUrl}
+                onClick={() => { setViewMode('split'); setPointerTool(pointerTool === 'inspect' || viewMode !== 'split' ? 'rect' : 'inspect'); }}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium disabled:opacity-50">
+                <ScanText className="h-3.5 w-3.5" /> {viewMode === 'split' && pointerTool !== 'inspect' ? 'Mover página' : 'Recuperar trecho'}
+              </button>
+              {onMarkImagePage && <button type="button"
+                disabled={queueBusy || isDrawing || selections.length > 1 || (!selections.length && page.status === 'image')}
+                onClick={() => {
+                  if (selections.length === 1) handleMarkAsIllustration();
+                  else onMarkImagePage(page.pageNumber);
+                }}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium disabled:opacity-50">
+                <ImageIcon className="h-3.5 w-3.5" /> {selections.length ? 'Marcar desenho' : 'Página como imagem'}
+              </button>}
+              <button type="button" disabled={queueBusy} onClick={() => onReprocessPage?.(page.pageNumber)}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium disabled:opacity-50">
+                <RefreshCw className="h-3.5 w-3.5" /> {page.status === 'pending' ? 'Ler página' : 'Reprocessar'}
+              </button>
+              <button type="button" disabled={queueBusy} onClick={() => onHeavyReprocessPage?.(page.pageNumber)}
+                className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-blue-700 px-3 text-xs font-medium text-white disabled:opacity-50">
+                <Zap className="h-3.5 w-3.5" /> Leitura detalhada
+              </button>
+          </div>}
+          {onUndo && <button type="button" onClick={undo} disabled={!undoCount || shortcutsBlocked}
+            aria-label="Desfazer edição" aria-keyshortcuts="Control+Z" title="Desfazer edição (Ctrl+Z)"
+            className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-slate-200 px-2 text-xs font-medium disabled:opacity-40">
+            <Undo2 className="h-3.5 w-3.5" /> Desfazer
+          </button>}
+          <details className="relative text-xs">
+            <summary className="cursor-pointer rounded-lg border border-slate-200 px-2 py-2.5 font-medium">Atalhos</summary>
+            <div className="absolute left-0 z-30 mt-1 w-56 space-y-1 rounded-lg border border-slate-200 bg-white p-3 shadow-lg">
+              <p><kbd>Ctrl+Z</kbd> · Desfazer edição</p>
+              <p><kbd>Shift+Q</kbd> · Selecionar área retangular</p>
+              {!translation && <>
+                <p><kbd>Shift+R</kbd> · Ler ou reprocessar a página</p>
+                <p><kbd>Shift+P</kbd> · Processar pendentes ou retomar OCR</p>
+              </>}
+              <p><kbd>Alt+Page Up/Down</kbd> · Trocar de página</p>
+            </div>
+          </details>
+          {headerAction && <div className="lg:ml-auto">{headerAction}</div>}
         </div>
+        {translation?.toolbar}
       </div>
       {cropNotice && <p role={cropNotice.error ? 'alert' : 'status'} className="px-4 py-2 text-xs">{cropNotice.message}</p>}
-      <div className="shrink-0 border-b border-slate-200 bg-white px-4 py-2">
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {viewMode === 'split' && page.previewImageUrl && (
+      <div className="shrink-0 border-b border-slate-200 bg-white px-3 py-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {(!translation || pointerTool !== 'inspect') && viewMode === 'split' && page.previewImageUrl && (
             <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
               <button
                 type="button"
                 onClick={() => {
                   setPointerTool('inspect');
                 }}
-                className={`min-h-[38px] px-3 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                className={`min-h-8 px-2 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                   pointerTool === 'inspect' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -438,7 +627,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                 onClick={() => {
                   setPointerTool('rect');
                 }}
-                className={`min-h-[38px] px-3 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                className={`min-h-8 px-2 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                   pointerTool === 'rect' ? 'bg-blue-700 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -450,7 +639,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                 onClick={() => {
                   setPointerTool('lasso');
                 }}
-                className={`min-h-[38px] px-3 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                className={`min-h-8 px-2 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                   pointerTool === 'lasso' ? 'bg-blue-700 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -460,11 +649,11 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
             </div>
           )}
 
-          <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
+          {!translation && <div className="flex max-w-full flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
             <button
               type="button"
               onClick={() => setViewMode('split')}
-              className={`min-h-[38px] px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-8 px-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                 viewMode === 'split' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -478,7 +667,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                 setWordAppliedNotice(false);
                 setViewMode('word-doc');
               }}
-              className={`min-h-[38px] px-3 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+              className={`min-h-8 px-2 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                 viewMode === 'word-doc' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -488,25 +677,40 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
             <button
               type="button"
               onClick={() => setViewMode('text-blocks')}
-              className={`min-h-[38px] px-3 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-8 px-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
                 viewMode === 'text-blocks' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               Ordem de leitura
             </button>
-          </div>
+          </div>}
 
           {viewMode === 'split' && (
             <button
               type="button"
               onClick={() => setShowOverlayBoxes((v) => !v)}
-              className="min-h-[40px] px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              className="min-h-9 px-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               {showOverlayBoxes ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
               Marcações
             </button>
           )}
 
+          {viewMode === 'split' && page.previewImageUrl && normalizedBlocks.length > 0 && (
+            <button type="button" aria-pressed={showPageText} onClick={() => setShowPageText((value) => !value)}
+              className="min-h-9 rounded-lg border border-slate-200 px-2 text-xs font-medium aria-pressed:bg-blue-100">
+              Texto sobre a página
+            </button>
+          )}
+          {viewMode === 'split' && page.previewImageUrl && selectedBlock && (
+            <button type="button" disabled={queueBusy} onClick={() => {
+              clearSelection();
+              setShowPageText(true);
+              setPointerTool('rect');
+            }} className="min-h-9 rounded-lg border border-slate-200 px-2 text-xs font-medium disabled:opacity-50">
+              Ajustar área do bloco
+            </button>
+          )}
         </div>
       </div>
 
@@ -520,7 +724,17 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
 
           {selections.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
-              <button
+              {selections.length === 1 && selectedBlock && (
+                <button type="button" disabled={queueBusy || isDrawing} onClick={() => {
+                  resizeBlock(selectedBlock, selections[0].box);
+                  clearSelection();
+                  setShowPageText(true);
+                  setPointerTool('inspect');
+                }} className="min-h-11 rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium">
+                  Aplicar área ao bloco
+                </button>
+              )}
+              {onOcrCropRegions && <button
                 type="button"
                 disabled={queueBusy || isReadingCrop || isDrawing}
                 onClick={() => void handleRunCropOcr()}
@@ -528,8 +742,8 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
               >
                 {isReadingCrop ? <Loader2 className="w-4 h-4 animate-spin" /> : <ScanText className="w-4 h-4" />}
                 {selections.length === 1 ? 'Ler só este trecho' : `Ler ${selections.length} trechos marcados`}
-              </button>
-              {selections.length === 1 && <>
+              </button>}
+              {selections.length === 1 && onAddTextBlock && <>
               <button
                 type="button"
                 disabled={queueBusy || isReadingCrop || isDrawing}
@@ -743,7 +957,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                           </select>
                           <button
                             type="button"
-                            onClick={() => onDeleteTextBlock(page.pageNumber, block.id)}
+                            onClick={() => onDeleteTextBlock?.(page.pageNumber, block.id)}
                             className="h-10 px-2.5 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 inline-flex items-center gap-1"
                             aria-label="Excluir bloco"
                           >
@@ -753,8 +967,9 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                       </div>
                       <textarea
                         value={block.text}
+                        onBlur={onEndTextEdit}
                         onChange={(e) =>
-                          onUpdateTextBlock(page.pageNumber, block.id, { text: e.target.value })
+                          onUpdateTextBlock(page.pageNumber, block.id, { text: e.target.value }, true)
                         }
                         rows={Math.max(2, block.text.split('\n').length)}
                         style={{
@@ -772,10 +987,9 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
           </div>
         </div>
       ) : (
-        <div className="min-w-0 flex-1 space-y-5 p-3 sm:p-5 lg:overflow-y-auto">
-          <div className="mx-auto grid max-w-[1400px] min-w-0 grid-cols-1 items-start gap-5 lg:grid-cols-2">
-            {/* Left Canvas: ALWAYS shows Original Scanned Page (even on error!) */}
-            <div className="space-y-2">
+        <div className="min-w-0 flex-1 p-3 sm:p-5 lg:min-h-0 lg:overflow-hidden">
+          <div className="mx-auto grid max-w-[1800px] min-w-0 grid-cols-1 gap-5 lg:h-full lg:grid-cols-2 lg:grid-rows-[minmax(0,1fr)]">
+            <div className="min-w-0 space-y-2 lg:overflow-y-auto lg:pr-2" data-review-pane="scan">
               <div className="flex flex-wrap items-center justify-between gap-1 px-1 text-xs text-slate-600">
                 <span className="font-medium text-slate-800 inline-flex items-center gap-1.5">
                   <ImageIcon className="w-3.5 h-3.5 text-slate-500" />
@@ -792,11 +1006,16 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
                 onPointerCancel={handlePointerUp}
+                onLostPointerCapture={(event) => {
+                  if (blockDrag.current?.pointerId !== event.pointerId) return;
+                  blockDrag.current = null;
+                  setDraftBox(null);
+                }}
                 style={{
                   aspectRatio: String(aspectRatio),
                   touchAction: pointerTool === 'inspect' ? 'auto' : 'none',
                 }}
-                className={`relative w-full bg-white border border-slate-200 rounded-lg overflow-hidden shadow-xs select-none ${
+                className={`relative w-full [container-type:inline-size] bg-white border border-slate-200 rounded-lg overflow-hidden shadow-xs select-none ${
                   pointerTool !== 'inspect' ? 'cursor-crosshair ring-2 ring-blue-600/30' : ''
                 }`}
               >
@@ -814,7 +1033,35 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                   </div>
                 )}
 
-                {showOverlayBoxes && page.status === 'done' && (
+                {showPageText && page.status === 'done' && (
+                  <div aria-hidden="true" data-testid="page-text-preview" className="pointer-events-none absolute inset-0">
+                    {normalizedBlocks.map((block) => {
+                      const mask = block.sourceBox ?? (draftBox?.id === block.id ? block : undefined);
+                      return mask && <div key={block.id} className="absolute bg-white" style={boxStyle(mask)} />;
+                    })}
+                    {normalizedBlocks.filter((block) => block.text.trim()).map((block) => (
+                      <div key={block.id} className="absolute bg-white" style={boxStyle(displayedBox(block))} />
+                    ))}
+                    {normalizedBlocks.map((block) => (
+                      <div key={block.id} className="absolute overflow-hidden whitespace-pre-wrap [overflow-wrap:anywhere]"
+                        style={{
+                          ...boxStyle(displayedBox(block)),
+                          fontFamily: FONT_MAP[globalFontOverride === 'auto' ? resolveFontKey(block.fontKey) : globalFontOverride].cssFamily,
+                          fontSize: `${100 * block.fontSizePt / Math.max(1, page.widthPt)}cqw`,
+                          lineHeight: 1.18,
+                          fontWeight: block.fontWeight,
+                          fontStyle: block.fontStyle,
+                          textAlign: block.alignment,
+                          color: block.colorHex,
+                          textDecoration: [block.underline && 'underline', block.strikethrough && 'line-through'].filter(Boolean).join(' '),
+                        }}>
+                        {block.text}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {showOverlayBoxes && (page.status === 'done' || page.illustrations.length > 0) && (
                   <div className="absolute inset-0 pointer-events-none">
                     {page.illustrations.map((ill) => (
                       <div
@@ -832,30 +1079,39 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                         </span>
                       </div>
                     ))}
-                    {pointerTool === 'inspect' &&
+                    {pointerTool === 'inspect' && page.status === 'done' &&
                       normalizedBlocks.map((block, index) => {
                         const isSel = selectedBlockId === block.id;
                         return (
-                          <button
-                            key={block.id}
-                            type="button"
-                            onClick={() => setSelectedBlockId(block.id)}
-                            style={{
-                              top: `${block.ymin / 10}%`,
-                              left: `${block.xmin / 10}%`,
-                              height: `${(block.ymax - block.ymin) / 10}%`,
-                              width: `${(block.xmax - block.xmin) / 10}%`,
-                            }}
-                            className={`pointer-events-auto absolute border transition-colors text-left ${
-                              isSel
-                                ? 'border-blue-700 bg-blue-600/15'
-                                : 'border-blue-500/45 hover:border-blue-700 hover:bg-blue-500/5'
-                            }`}
-                            title={block.text.slice(0, 80)}
-                            aria-label={`Bloco ${index + 1}: ${block.text.slice(0, 80)}`}
-                          >
-                            <span className="absolute left-0 top-0 rounded-br bg-blue-700 px-1 text-xs text-white">{index + 1}</span>
-                          </button>
+                          <div key={block.id} className={`absolute ${isSel ? 'z-10' : ''}`}
+                            data-block-box={block.id} style={boxStyle(displayedBox(block))}>
+                            <button
+                              type="button"
+                              onPointerDown={(event) => startBlockDrag(event, block, 'move')}
+                              onClick={() => {
+                                setSelectedBlockId(block.id);
+                                if (window.matchMedia('(min-width: 1024px)').matches) {
+                                  document.getElementById(`ocr-editor-${block.id}`)?.focus();
+                                }
+                              }}
+                              className={`pointer-events-auto absolute inset-0 border transition-colors text-left ${queueBusy ? '' : 'cursor-move'} ${
+                                showPageText ? (isSel ? 'border-blue-700' : 'border-transparent hover:border-blue-600') : isSel
+                                  ? 'border-blue-700 bg-blue-600/15'
+                                  : 'border-blue-500/45 hover:border-blue-700 hover:bg-blue-500/5'
+                              }`}
+                              aria-label={`Bloco ${index + 1}: ${block.text.slice(0, 80)}`}
+                            >
+                              {!showPageText && <span className="absolute left-0 top-0 rounded-br bg-blue-700 px-1 text-xs text-white">{index + 1}</span>}
+                            </button>
+                            {isSel && !queueBusy && resizeHandles.map(([handle, label, position]) => (
+                              <span key={handle} data-resize-handle={handle}
+                                title={`Redimensionar pelo ${label}`}
+                                onPointerDown={(event) => startBlockDrag(event, block, handle)}
+                                className={`pointer-events-auto absolute z-10 grid size-3 -translate-x-1/2 -translate-y-1/2 place-items-center [@media(pointer:coarse)]:hidden ${position}`}>
+                                <span className="size-2 rounded-sm border border-blue-700 bg-white shadow-sm" />
+                              </span>
+                            ))}
+                          </div>
                         );
                       })}
                   </div>
@@ -900,19 +1156,22 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
               </div>
             </div>
 
-            <div className="min-w-0 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <div className="min-w-0 space-y-2 lg:overflow-y-auto lg:px-2" data-review-pane="text">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1 lg:sticky lg:top-0 lg:z-10 lg:bg-slate-50">
                 <h3 className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-800">
                   <TypeIcon className="h-4 w-4 text-blue-700" />
-                  Texto reconhecido
+                  {translation ? 'Texto em português' : 'Texto reconhecido'}
                 </h3>
-                <button type="button" onClick={() => handleAddManualBlock()}
+                {!translation && <button type="button" onClick={() => handleAddManualBlock()}
                   className="inline-flex min-h-10 items-center gap-1 text-xs font-medium text-blue-700 hover:underline">
                   <Plus className="h-4 w-4" /> Novo bloco
-                </button>
+                </button>}
+                <p className="hidden w-full pb-1 text-xs text-slate-600 lg:block">
+                  Clique num bloco para editar. Arraste pelo centro para mover ou pelas alças para redimensionar.
+                </p>
               </div>
 
-              <div aria-label="Texto reconhecido da página"
+              <section aria-label={translation ? 'Tradução da página' : 'Texto reconhecido da página'}
                 className="min-w-0 space-y-4 rounded-lg border border-slate-200 p-3 shadow-xs sm:p-5"
                 style={{ backgroundColor: page.paperTintHex || '#FCFBF7' }}>
                 {page.status === 'processing' ? (
@@ -924,30 +1183,120 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                     {page.errorMessage || 'Tente a leitura detalhada ou selecione um trecho do scan.'}
                   </p>
                 ) : page.status === 'image' ? (
-                  <p className="text-sm text-slate-600">Página marcada como imagem.</p>
+                  <p className="text-sm text-slate-600">{page.imageTextLayer ? `Página com imagem · numeração lida: ${page.textBlocks.map(({ text }) => text).join(' ')}` : 'Página marcada como imagem.'}</p>
                 ) : page.status === 'pending' ? (
                   <p className="text-sm text-slate-600">Inicie o OCR para ver o texto da página.</p>
                 ) : normalizedBlocks.length === 0 ? (
                   <p className="text-sm text-slate-600">Nenhum texto reconhecido nesta página.</p>
                 ) : (
-                  normalizedBlocks.map((block) => {
+                  normalizedBlocks.map((block, index) => {
                     const key = globalFontOverride !== 'auto' ? globalFontOverride : resolveFontKey(block.fontKey);
-                    const isSelected = selectedBlockId === block.id;
+                    const fieldLayout = 'w-full min-w-0 whitespace-pre-wrap px-2 py-1.5 leading-relaxed [overflow-wrap:anywhere]';
                     return (
-                      <button key={block.id} type="button" aria-pressed={isSelected}
-                        onClick={() => setSelectedBlockId(block.id)}
-                        className={`block w-full min-w-0 whitespace-pre-wrap select-text rounded px-1 leading-relaxed [overflow-wrap:anywhere] ${isSelected
-                          ? 'bg-blue-500/15 ring-2 ring-blue-700' : 'hover:bg-blue-500/10'}`}
-                        style={{
-                          fontFamily: FONT_MAP[key].cssFamily,
-                          fontSize: `clamp(1rem, ${Math.max(1, (block.fontSizePt || 11) / 12)}rem, 2rem)`,
-                          fontWeight: block.fontWeight,
-                          fontStyle: block.fontStyle,
-                          textAlign: block.alignment,
-                          color: block.colorHex || '#1A1817',
-                        }}>
-                        {cleanIndexLeaders(block.text)}
-                      </button>
+                      <div key={block.id} className="min-w-0">
+                        {translation && <details className="mb-1 rounded bg-slate-100 p-2 text-xs">
+                          <summary className="cursor-pointer">Inglês · bloco {index + 1}</summary>
+                          <p className="mt-1 whitespace-pre-wrap break-words">{translation.sources[block.id]}</p>
+                        </details>}
+                        {translation?.changed.has(block.id) && <p className="mb-1 flex flex-wrap items-center gap-2 text-xs text-amber-800">
+                          O inglês mudou após a tradução.
+                          <button type="button" className="rounded border px-2 py-1"
+                            onClick={() => translation.onAcceptSource(block.id)}>Marcar como conferido</button>
+                        </p>}
+                        <div className="mb-1 hidden flex-wrap items-center justify-between gap-1 text-xs text-slate-600 lg:flex">
+                          <span>Bloco {index + 1}</span>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <select aria-label={`Posição no PDF do bloco ${index + 1}`}
+                              className="max-w-full rounded border bg-white px-1 py-1"
+                              disabled={queueBusy}
+                              value={block.xmin === 55 && block.xmax === 485 ? 'left'
+                                : block.xmin === 515 && block.xmax === 945 ? 'right'
+                                : block.xmin === 55 && block.xmax === 945 ? 'full' : ''}
+                              onChange={(event) => {
+                                const positions = { left: [55, 485], right: [515, 945], full: [55, 945] } as const;
+                                const position = positions[event.target.value as keyof typeof positions];
+                                if (position) placeBlockInColumn(block, position[0], position[1]);
+                              }}>
+                              <option value="" disabled>Posição no PDF</option>
+                              <option value="left">Coluna esquerda</option>
+                              <option value="right">Coluna direita</option>
+                              <option value="full">Largura inteira</option>
+                            </select>
+                            <button type="button" disabled={queueBusy || index === 0}
+                              aria-label={`Subir bloco ${index + 1}`}
+                              onClick={() => moveBlock(index, -1)}
+                              className="rounded px-2 py-1 hover:bg-blue-50 disabled:opacity-40">Subir</button>
+                            <button type="button" disabled={queueBusy || index === normalizedBlocks.length - 1}
+                              aria-label={`Descer bloco ${index + 1}`}
+                              onClick={() => moveBlock(index, 1)}
+                              className="rounded px-2 py-1 hover:bg-blue-50 disabled:opacity-40">Descer</button>
+                          </div>
+                        </div>
+                        {selectedBlockId === block.id && (
+                          <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                            <select aria-label="Fonte do bloco" value={resolveFontKey(block.fontKey)}
+                              onChange={(event) => onUpdateTextBlock(page.pageNumber, block.id, { fontKey: event.target.value as FontKey })}
+                              className="min-h-9 max-w-full rounded border border-slate-200 bg-white px-2 text-xs">
+                              {FONT_CATALOG.map((font) => <option key={font.key} value={font.key}>{font.label}</option>)}
+                            </select>
+                            <label className="flex items-center gap-1 text-xs">
+                              <input aria-label="Tamanho da fonte" type="number" min={5} max={72}
+                                key={block.fontSizePt}
+                                defaultValue={Math.round(block.fontSizePt)}
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Enter') event.currentTarget.blur();
+                                }}
+                                onBlur={(event) => {
+                                  const value = event.currentTarget.valueAsNumber;
+                                  if (Number.isFinite(value)) {
+                                    const size = Math.min(72, Math.max(5, value));
+                                    if (size !== Math.round(block.fontSizePt)) onUpdateTextBlock(page.pageNumber, block.id, { fontSizePt: size });
+                                    event.currentTarget.value = String(size);
+                                  } else event.currentTarget.value = String(Math.round(block.fontSizePt));
+                                }}
+                                className="h-9 w-16 rounded border border-slate-200 bg-white px-2" /> pt
+                            </label>
+                            {([
+                              ['Negrito', Bold, block.fontWeight === 'bold', { fontWeight: block.fontWeight === 'bold' ? 'normal' : 'bold' }],
+                              ['Itálico', Italic, block.fontStyle === 'italic', { fontStyle: block.fontStyle === 'italic' ? 'normal' : 'italic' }],
+                              ['Tachado', Strikethrough, !!block.strikethrough, { strikethrough: !block.strikethrough }],
+                              ['Sublinhado', Underline, !!block.underline, { underline: !block.underline }],
+                            ] as const).map(([label, Icon, active, patch]) => (
+                              <button key={label} type="button" aria-label={label} aria-pressed={active} title={label}
+                                onClick={() => onUpdateTextBlock(page.pageNumber, block.id, patch)}
+                                className="inline-flex h-9 w-9 items-center justify-center rounded border border-slate-200 bg-white aria-pressed:border-blue-700 aria-pressed:bg-blue-700 aria-pressed:text-white">
+                                <Icon className="h-4 w-4" />
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        <div className={`relative min-w-0 rounded border ${selectedBlockId === block.id
+                            ? 'border-blue-500' : 'border-slate-200'}`}
+                          style={{
+                            fontFamily: FONT_MAP[key].cssFamily,
+                            fontSize: `clamp(1rem, ${Math.max(1, (block.fontSizePt || 11) / 12)}rem, 2rem)`,
+                            fontWeight: block.fontWeight,
+                            fontStyle: block.fontStyle,
+                            textDecoration: [block.underline && 'underline', block.strikethrough && 'line-through'].filter(Boolean).join(' '),
+                            textAlign: block.alignment,
+                            color: block.colorHex || '#1A1817',
+                          }}>
+                          {/* The mirror reserves space for wrapped lines and a trailing newline. */}
+                          <div aria-hidden="true" className={`invisible ${fieldLayout}`}>
+                            {block.text}{' '}
+                          </div>
+                          <textarea id={`ocr-editor-${block.id}`} aria-label={`Editar bloco ${index + 1}`}
+                            value={block.text}
+                            rows={1}
+                            style={{ textDecoration: [block.underline && 'underline', block.strikethrough && 'line-through'].filter(Boolean).join(' ') }}
+                            placeholder="Digite ou cole texto"
+                            onFocus={() => setSelectedBlockId(block.id)}
+                            onBlur={onEndTextEdit}
+                            onChange={(event) => onUpdateTextBlock(page.pageNumber, block.id, { text: event.target.value }, true)}
+                            className={`absolute inset-0 block h-full resize-none rounded bg-transparent ${fieldLayout}`}
+                          />
+                        </div>
+                      </div>
                     );
                   })
                 )}
@@ -956,7 +1305,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                     pageImageUrl={page.previewImageUrl!}
                     {...illustration} />
                 ))}
-              </div>
+              </section>
 
               {/* Word-Style Block Formatting, Merge, Line-Join & Position/Column Controls */}
               {selectedBlock && (
@@ -981,7 +1330,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                         Linha Única
                       </button>
 
-                      {nextBlock && (
+                      {!translation && nextBlock && (
                         <button
                           type="button"
                           onClick={handleMergeWithNext}
@@ -993,102 +1342,21 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                         </button>
                       )}
 
-                      <button
+                      {!translation && <button
                         type="button"
                         onClick={() => {
-                          onDeleteTextBlock(page.pageNumber, selectedBlock.id);
+                          onDeleteTextBlock?.(page.pageNumber, selectedBlock.id);
                           setSelectedBlockId(null);
                         }}
                         className="h-10 px-3 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 inline-flex items-center gap-1.5"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         Excluir
-                      </button>
+                      </button>}
                     </div>
                   </div>
 
-                  {/* Word Formatting Row */}
                   <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      value={selectedBlock.fontKey}
-                      onChange={(e) =>
-                        onUpdateTextBlock(page.pageNumber, selectedBlock.id, {
-                          fontKey: e.target.value as FontKey,
-                        })
-                      }
-                      className="h-11 px-3 text-xs bg-white border border-slate-200 rounded-lg text-slate-800"
-                    >
-                      {FONT_CATALOG.map((f) => (
-                        <option key={f.key} value={f.key}>
-                          {f.label}
-                        </option>
-                      ))}
-                    </select>
-
-                    <div className="flex items-center border border-slate-200 rounded-lg overflow-hidden">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateTextBlock(page.pageNumber, selectedBlock.id, {
-                            fontSizePt: Math.max(5, (selectedBlock.fontSizePt || 11) - 1),
-                          })
-                        }
-                        className="w-11 h-11 flex items-center justify-center bg-slate-50 hover:bg-slate-100 text-slate-800"
-                        aria-label="Diminuir fonte"
-                      >
-                        <Minus className="w-4 h-4" />
-                      </button>
-                      <span className="px-2.5 text-xs font-mono tabular-nums text-slate-900">
-                        {Math.round(selectedBlock.fontSizePt)} pt
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onUpdateTextBlock(page.pageNumber, selectedBlock.id, {
-                            fontSizePt: Math.min(72, (selectedBlock.fontSizePt || 11) + 1),
-                          })
-                        }
-                        className="w-11 h-11 flex items-center justify-center bg-slate-50 hover:bg-slate-100 text-slate-800"
-                        aria-label="Aumentar fonte"
-                      >
-                        <Plus className="w-4 h-4" />
-                      </button>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateTextBlock(page.pageNumber, selectedBlock.id, {
-                          fontWeight: selectedBlock.fontWeight === 'bold' ? 'normal' : 'bold',
-                        })
-                      }
-                      className={`w-11 h-11 rounded-lg border flex items-center justify-center ${
-                        selectedBlock.fontWeight === 'bold'
-                          ? 'bg-blue-700 text-white border-blue-700'
-                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                      }`}
-                      aria-label="Negrito"
-                    >
-                      <Bold className="w-4 h-4" />
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onUpdateTextBlock(page.pageNumber, selectedBlock.id, {
-                          fontStyle: selectedBlock.fontStyle === 'italic' ? 'normal' : 'italic',
-                        })
-                      }
-                      className={`w-11 h-11 rounded-lg border flex items-center justify-center ${
-                        selectedBlock.fontStyle === 'italic'
-                          ? 'bg-blue-700 text-white border-blue-700'
-                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                      }`}
-                      aria-label="Itálico"
-                    >
-                      <Italic className="w-4 h-4" />
-                    </button>
-
                     <div className="flex items-center border border-slate-200 rounded-lg overflow-hidden">
                       {(
                         [
@@ -1123,7 +1391,8 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                     <button
                       type="button"
                       onClick={() =>
-                        onUpdateTextBlock(page.pageNumber, selectedBlock.id, {
+                        resizeBlock(selectedBlock, {
+                          ...selectedBlock,
                           ymin: Math.max(10, selectedBlock.ymin - 15),
                           ymax: Math.max(30, selectedBlock.ymax - 15),
                         })
@@ -1135,7 +1404,8 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                     <button
                       type="button"
                       onClick={() =>
-                        onUpdateTextBlock(page.pageNumber, selectedBlock.id, {
+                        resizeBlock(selectedBlock, {
+                          ...selectedBlock,
                           ymin: Math.min(960, selectedBlock.ymin + 15),
                           ymax: Math.min(990, selectedBlock.ymax + 15),
                         })
@@ -1147,7 +1417,8 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                     <button
                       type="button"
                       onClick={() =>
-                        onUpdateTextBlock(page.pageNumber, selectedBlock.id, {
+                        resizeBlock(selectedBlock, {
+                          ...selectedBlock,
                           xmin: Math.max(12, selectedBlock.xmin - 20),
                           xmax: Math.max(40, selectedBlock.xmax - 20),
                         })
@@ -1159,7 +1430,8 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                     <button
                       type="button"
                       onClick={() =>
-                        onUpdateTextBlock(page.pageNumber, selectedBlock.id, {
+                        resizeBlock(selectedBlock, {
+                          ...selectedBlock,
                           xmin: Math.min(950, selectedBlock.xmin + 20),
                           xmax: Math.min(988, selectedBlock.xmax + 20),
                         })
@@ -1171,21 +1443,31 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                     <button
                       type="button"
                       onClick={() =>
-                        onUpdateTextBlock(page.pageNumber, selectedBlock.id, {
-                          xmax: Math.min(988, selectedBlock.xmax + 60),
-                        })
+                        resizeBlock(selectedBlock, { ...selectedBlock, xmax: Math.min(1000, selectedBlock.xmax + 60) })
                       }
                       className="h-10 px-2.5 bg-slate-100 hover:bg-slate-200 rounded-lg"
                     >
                       Alargar +
                     </button>
+                    <button type="button" disabled={selectedBlock.xmax - selectedBlock.xmin <= 10}
+                      onClick={() => resizeBlock(selectedBlock, { ...selectedBlock, xmax: Math.max(selectedBlock.xmin + 10, selectedBlock.xmax - 60) })}
+                      className="h-10 rounded-lg bg-slate-100 px-2.5 hover:bg-slate-200 disabled:opacity-40">
+                      Estreitar
+                    </button>
+                    <button type="button" disabled={selectedBlock.ymax >= 1000}
+                      onClick={() => resizeBlock(selectedBlock, { ...selectedBlock, ymax: Math.min(1000, selectedBlock.ymax + 30) })}
+                      className="h-10 rounded-lg bg-slate-100 px-2.5 hover:bg-slate-200 disabled:opacity-40">
+                      Aumentar altura
+                    </button>
+                    <button type="button" disabled={selectedBlock.ymax - selectedBlock.ymin <= 10}
+                      onClick={() => resizeBlock(selectedBlock, { ...selectedBlock, ymax: Math.max(selectedBlock.ymin + 10, selectedBlock.ymax - 30) })}
+                      className="h-10 rounded-lg bg-slate-100 px-2.5 hover:bg-slate-200 disabled:opacity-40">
+                      Diminuir altura
+                    </button>
                     <button
                       type="button"
                       onClick={() =>
-                        onUpdateTextBlock(page.pageNumber, selectedBlock.id, {
-                          xmin: 55,
-                          xmax: 945,
-                        })
+                        placeBlockInColumn(selectedBlock, 55, 945)
                       }
                       className="h-10 px-2.5 bg-slate-100 hover:bg-slate-200 rounded-lg"
                     >
@@ -1194,10 +1476,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                     <button
                       type="button"
                       onClick={() =>
-                        onUpdateTextBlock(page.pageNumber, selectedBlock.id, {
-                          xmin: 55,
-                          xmax: 485,
-                        })
+                        placeBlockInColumn(selectedBlock, 55, 485)
                       }
                       className="h-10 px-2.5 bg-slate-100 hover:bg-slate-200 rounded-lg"
                     >
@@ -1206,10 +1485,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                     <button
                       type="button"
                       onClick={() =>
-                        onUpdateTextBlock(page.pageNumber, selectedBlock.id, {
-                          xmin: 515,
-                          xmax: 945,
-                        })
+                        placeBlockInColumn(selectedBlock, 515, 945)
                       }
                       className="h-10 px-2.5 bg-slate-100 hover:bg-slate-200 rounded-lg"
                     >
@@ -1217,14 +1493,6 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                     </button>
                   </div>
 
-                  <textarea
-                    value={selectedBlock.text}
-                    onChange={(e) =>
-                      onUpdateTextBlock(page.pageNumber, selectedBlock.id, { text: e.target.value })
-                    }
-                    rows={4}
-                    className="w-full p-3 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:bg-white"
-                  />
                 </div>
               )}
 
@@ -1241,14 +1509,14 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                         className="inline-flex items-center gap-2 pl-3 pr-1.5 py-1.5 border border-slate-200 rounded-lg bg-slate-50 text-xs text-slate-700"
                       >
                         <span className="truncate max-w-[160px]">{ill.label}</span>
-                        <button
+                        {!translation && <button
                           type="button"
-                          onClick={() => onDeleteIllustration(page.pageNumber, ill.id)}
+                          onClick={() => onDeleteIllustration?.(page.pageNumber, ill.id)}
                           className="w-8 h-8 rounded-md hover:bg-red-100 text-slate-500 hover:text-red-700 flex items-center justify-center"
                           aria-label={`Remover ${ill.label}`}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        </button>}
                       </div>
                     ))}
                   </div>

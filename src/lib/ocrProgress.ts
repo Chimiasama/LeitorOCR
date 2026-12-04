@@ -1,4 +1,5 @@
 import type { PageOcrResult } from '../types/ocr';
+import type { TranslationPage } from './translation';
 
 type Checkpoint = { documentId: string; page: PageOcrResult };
 
@@ -6,9 +7,11 @@ let database: Promise<IDBDatabase> | undefined;
 
 function openDatabase() {
   database ??= new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open('leitorocr-progress', 2);
+    const request = indexedDB.open('leitorocr-progress', 3);
     request.onupgradeneeded = (event) => {
-      request.result.createObjectStore('books', { keyPath: 'id' });
+      const translations = request.result.createObjectStore('translations', { keyPath: ['documentId', 'pageNumber'] });
+      translations.createIndex('documentId', 'documentId');
+      if (event.oldVersion < 2) request.result.createObjectStore('books', { keyPath: 'id' });
       if (event.oldVersion > 0) return;
       const store = request.result.createObjectStore('pages', { keyPath: ['documentId', 'page.pageNumber'] });
       store.createIndex('documentId', 'documentId');
@@ -17,6 +20,28 @@ function openDatabase() {
     request.onerror = () => reject(request.error);
   });
   return database;
+}
+
+export async function readTranslation(documentId: string): Promise<Map<number, TranslationPage>> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const request = db.transaction('translations').objectStore('translations').index('documentId').getAll(documentId);
+    request.onsuccess = () => resolve(new Map(
+      (request.result as { pageNumber: number; edition: TranslationPage }[])
+        .map(({ pageNumber, edition }) => [pageNumber, edition]),
+    ));
+    request.onerror = () => reject(request.error);
+  });
+}
+
+export async function saveTranslation(documentId: string, pageNumber: number, edition: TranslationPage) {
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction('translations', 'readwrite');
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+    tx.objectStore('translations').put({ documentId, pageNumber, edition });
+  });
 }
 
 export async function readProgress(documentId: string): Promise<Map<number, PageOcrResult>> {
@@ -73,7 +98,7 @@ export interface SavedBook {
 async function booksTransaction<T>(mode: IDBTransactionMode, action: (tx: IDBTransaction) => IDBRequest<T>): Promise<T> {
   const db = await openDatabase();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(['books', 'pages'], mode);
+    const tx = db.transaction(['books', 'pages', 'translations'], mode);
     const request = action(tx);
     tx.oncomplete = () => resolve(request.result);
     tx.onabort = () => reject(tx.error);
@@ -95,13 +120,15 @@ export function rememberBook(book: SavedBook, preserveReviewed = false) {
 
 export function forgetBook(id: string) {
   return booksTransaction<undefined>('readwrite', (tx) => {
-    const cursor = tx.objectStore('pages').index('documentId').openCursor(IDBKeyRange.only(id));
-    cursor.onsuccess = () => {
-      if (cursor.result) {
-        cursor.result.delete();
-        cursor.result.continue();
-      }
-    };
+    for (const store of ['pages', 'translations']) {
+      const cursor = tx.objectStore(store).index('documentId').openCursor(IDBKeyRange.only(id));
+      cursor.onsuccess = () => {
+        if (cursor.result) {
+          cursor.result.delete();
+          cursor.result.continue();
+        }
+      };
+    }
     return tx.objectStore('books').delete(id);
   });
 }
@@ -134,9 +161,15 @@ export async function restoreBookBackup(file: File) {
       !Array.isArray(identity[3]) || !identity[3].every((part) => part === null || typeof part === 'string') ||
       new Set(pages.map((page) => page?.pageNumber)).size !== pages.length ||
       pages.some((page) => !page || !Number.isInteger(page.pageNumber) || page.pageNumber < 1 ||
-        page.pageNumber > book.totalPages || !['done', 'image', 'error'].includes(page.status) ||
+        page.pageNumber > book.totalPages || !['done', 'image', 'error', 'pending'].includes(page.status) ||
         !Number.isFinite(page.widthPt) || !Number.isFinite(page.heightPt) ||
         !Array.isArray(page.textBlocks) || !Array.isArray(page.illustrations) ||
+        (page.visualReview !== undefined && (!page.visualReview ||
+          !['marked', 'ready', 'error'].includes(page.visualReview.state) ||
+          (page.visualReview.error !== undefined && typeof page.visualReview.error !== 'string') ||
+          (page.visualReview.candidates !== undefined && (!Array.isArray(page.visualReview.candidates) ||
+            page.visualReview.candidates.some((block) => !block || typeof block.id !== 'string' || typeof block.text !== 'string' ||
+              ![block.xmin, block.xmax, block.ymin, block.ymax].every(Number.isFinite)))))) ||
         page.textBlocks.some((block) => !block || typeof block.id !== 'string' || typeof block.text !== 'string' ||
           (block.lines !== undefined && (!Array.isArray(block.lines) ||
             block.lines.some((line) => !line || typeof line.text !== 'string')))))) {

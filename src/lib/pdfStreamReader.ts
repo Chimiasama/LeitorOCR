@@ -82,7 +82,10 @@ export async function openLargePdfStream(file: File): Promise<StreamedPdfHandle>
 }
 
 export function ocrPixelLimit(dpi: number, enhanced: boolean): number {
-  return enhanced ? 3800 : dpi <= 220 ? 1850 : 2300;
+  if (dpi >= 600) return 6000;
+  if (dpi >= 450) return 5300;
+  if (enhanced || dpi >= 300) return 3800;
+  return dpi <= 220 ? 1850 : 2300;
 }
 
 export interface RenderedPageBitmap {

@@ -44,6 +44,10 @@ export function mergeOcrRegion(
     }];
   });
 
+  return insertBlocksInReadingOrder(existing, additions);
+}
+
+export function insertBlocksInReadingOrder<T extends NormalizedBox>(existing: T[], additions: T[]): T[] {
   const result = [...existing];
   const order = readingOrder([...existing, ...additions]);
   for (const [index, block] of order.entries()) {

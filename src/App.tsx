@@ -21,13 +21,19 @@ import { openLargePdfStream, renderPdfPageForOcr, type StreamedPdfHandle } from 
 import { matchSavedBook, readProgress, readProgressPages, rememberBook, saveProgress } from './lib/ocrProgress';
 import { backgroundAvailable, backgroundOcr, pageFromBackground, startBackgroundOcr, type BackgroundStatus } from './lib/backgroundOcr';
 import { SavedBooks } from './components/SavedBooks';
-import { recognizePage } from './lib/localOcr';
+import { useUndoHistory } from './lib/useUndoHistory';
+import { compareVisualLine } from './lib/visualReview';
+import { recognizeVision, type VisionSettings } from './lib/visionOcr';
+import { MAX_OCR_WORKERS, recognizePage } from './lib/localOcr';
+import { formatOcrDiagnostics, type OcrSample } from './lib/ocrDiagnostics';
+import { version as appVersion } from '../package.json';
 import { addSearchableLayer } from './lib/preservePdf';
 import { shareExport, usesNativeExports } from './lib/saveExport';
 import { buildFaithfulPdf } from './lib/pdfReconstructor';
 import { generateSampleScannedPdf } from './lib/sampleScannedPdf';
-import { mergeOcrRegion } from './lib/mergeOcrRegion';
+import { insertBlocksInReadingOrder, mergeOcrRegion } from './lib/mergeOcrRegion';
 import { PageInspector, type InspectorView } from './components/PageInspector';
+import { TranslationEditor } from './components/TranslationEditor';
 import { FontCatalogView } from './components/FontCatalogView';
 import { PythonPipelineView } from './components/PythonPipelineView';
 import type {
@@ -44,6 +50,8 @@ import type {
 } from './types/ocr';
 
 type ActiveSection = 'studio' | 'books' | 'fonts' | 'python' | 'export';
+const isDesktop = import.meta.env.MODE === 'desktop' && location.protocol === 'leitorocr:';
+const ocrWorkerOptions = Array.from({ length: MAX_OCR_WORKERS }, (_, index) => index + 1);
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -56,6 +64,7 @@ function formatBytes(bytes: number): string {
 const MAX_CACHED_PREVIEWS = 5;
 
 export default function App() {
+  const [translationDocument, setTranslationDocument] = useState<string | null>(null);
   const [activeSection, setActiveSection] = useState<ActiveSection>('studio');
   const [docMeta, setDocMeta] = useState<PdfDocumentMeta | null>(null);
   const [pages, setPages] = useState<PageOcrResult[]>([]);
@@ -90,6 +99,32 @@ export default function App() {
   const [preparingBackground, setPreparingBackground] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
+  const [ocrWorkers, setOcrWorkers] = useState(1);
+  const [ocrEngine, setOcrEngine] = useState('classic');
+  const [reviewingVisual, setReviewingVisual] = useState(false);
+  const [visionSettings, setVisionSettings] = useState<VisionSettings>();
+  const [visionError, setVisionError] = useState('');
+  const [configuringVision, setConfiguringVision] = useState(false);
+  const visualOcr = isDesktop && ocrEngine === 'vision';
+
+  useEffect(() => {
+    if (!isDesktop) return;
+    void window.leitorocrVision?.settings().then(setVisionSettings).catch(() =>
+      setVisionError('Não foi possível carregar a configuração do motor visual.'));
+  }, []);
+
+  const configureVision = async (cpu?: boolean) => {
+    if (!window.leitorocrVision || configuringVision) return;
+    setConfiguringVision(true);
+    setVisionError('');
+    try {
+      setVisionSettings(cpu === undefined ? await window.leitorocrVision.chooseFolder() : await window.leitorocrVision.setCpu(cpu));
+    } catch (error) {
+      setVisionError(error instanceof Error ? error.message : 'Não foi possível configurar a leitura visual.');
+    } finally {
+      setConfiguringVision(false);
+    }
+  };
   const [queueError, setQueueError] = useState<string | null>(null);
 
   // Export state
@@ -110,6 +145,17 @@ export default function App() {
   const previewOrderRef = useRef<number[]>([]);
   const checkpointRef = useRef(new Map<number, PageOcrResult>());
   const pendingQueueRef = useRef<number[]>([]);
+  const { count: undoCount, record: recordUndo, take: takeUndo, clear: clearUndo, endGroup: endTextEdit } =
+    useUndoHistory<Omit<PageOcrResult, 'previewImageUrl'>>();
+  const rememberPage = useCallback((page: PageOcrResult | undefined, group?: string) => {
+    if (!page) return;
+    const { previewImageUrl: _preview, ...snapshot } = page;
+    recordUndo(snapshot, group);
+  }, [recordUndo]);
+  const diagnosticRef = useRef<{ collecting: boolean; startedAt: number; samples: OcrSample[] } | null>(null);
+  const [diagnosing, setDiagnosing] = useState(false);
+  const [diagnosticCount, setDiagnosticCount] = useState(0);
+  const [diagnosticError, setDiagnosticError] = useState('');
   const lastExportUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -129,6 +175,11 @@ export default function App() {
     setQueueError(null);
     setExportError(null);
     setIsOpeningPdf(true);
+    clearUndo();
+    diagnosticRef.current = null;
+    setDiagnosing(false);
+    setDiagnosticCount(0);
+    setDiagnosticError('');
     pauseRequestedRef.current = true;
     setIsRunning(false);
     setIsPaused(false);
@@ -205,16 +256,17 @@ export default function App() {
     } finally {
       if (isMountedRef.current) setIsOpeningPdf(false);
     }
-  }, []);
+  }, [clearUndo]);
 
   useEffect(() => {
     if (!documentId) return;
     const saved = checkpointRef.current;
     const changed = pages.filter((page) => {
-      if (page.status !== 'done' && page.status !== 'error' && page.status !== 'image') return false;
       const previous = saved.get(page.pageNumber);
-      return !previous || previous.status !== page.status || previous.textBlocks !== page.textBlocks ||
-        previous.illustrations !== page.illustrations || previous.errorMessage !== page.errorMessage;
+      if (page.status === 'processing' ||
+        (page.status === 'pending' && !page.illustrations.length && !page.visualReview && !previous)) return false;
+      return !previous || previous.status !== page.status || previous.imageTextLayer !== page.imageTextLayer || previous.textBlocks !== page.textBlocks ||
+        previous.illustrations !== page.illustrations || previous.visualReview !== page.visualReview || previous.errorMessage !== page.errorMessage;
     });
     if (!changed.length) return;
     for (const page of changed) saved.set(page.pageNumber, { ...page, previewImageUrl: undefined });
@@ -366,11 +418,31 @@ export default function App() {
   const processSinglePage = useCallback(
     async (
       pageNumber: number,
-      options?: { heavy?: boolean },
+      options?: { heavy?: boolean; workerIndex?: number },
     ): Promise<{ ok: boolean }> => {
       const handle = pdfHandleRef.current;
       if (!handle) return { ok: false };
       const useHeavy = options?.heavy ?? (precisionMode === 'heavy' || precisionMode === 'balanced');
+      const requestedDpi = useHeavy ? Math.max(360, targetDpi) : precisionMode === 'maximum' ? Math.max(260, targetDpi) : targetDpi;
+      const workerIndex = options?.workerIndex ?? 0;
+      if (visualOcr && !visionSettings?.folder) {
+        setQueueError('Escolha a pasta do modelo visual antes de iniciar a leitura.');
+        return { ok: false };
+      }
+      const diagnostic = diagnosticRef.current?.collecting ? diagnosticRef.current : null;
+      const started = diagnostic ? performance.now() : 0;
+      const sample: OcrSample | undefined = diagnostic ? {
+        page: pageNumber,
+        engine: visualOcr ? 'visual' : 'tesseract',
+        worker: workerIndex + 1,
+        startOffsetMs: started - diagnostic.startedAt,
+        language: languageMode,
+        mode: precisionMode,
+        enhanced: useHeavy,
+        requestedDpi,
+        totalMs: 0,
+        status: 'render-error',
+      } : undefined;
 
       setQueueError(null);
       setPages((prev) =>
@@ -383,10 +455,17 @@ export default function App() {
         const rendered = await renderPdfPageForOcr(
           handle.pdfDoc,
           pageNumber,
-          useHeavy ? 360 : precisionMode === 'maximum' ? Math.max(260, targetDpi) : targetDpi,
+          requestedDpi,
           useHeavy,
         );
         if (pdfHandleRef.current !== handle) return { ok: false };
+        if (sample) {
+          sample.preparationMs = performance.now() - started;
+          sample.pixels = [rendered.pixelWidth, rendered.pixelHeight];
+          sample.effectiveDpi = 72 * Math.max(rendered.pixelWidth, rendered.pixelHeight) /
+            Math.max(rendered.widthPt, rendered.heightPt);
+          sample.status = 'ocr-error';
+        }
         const { dataUrl, evicted } = cachePreviewBounded(pageNumber, rendered.dataUrl);
 
         setPages((prev) =>
@@ -406,8 +485,9 @@ export default function App() {
           }),
         );
 
-        // Skip API call completely on blank separator pages (unless user explicitly forced heavy mode)
+        // Skip recognition on blank separator pages outside detailed OCR.
         if (rendered.isBlank && !useHeavy) {
+          if (sample) sample.status = 'blank';
           if (!isMountedRef.current) return { ok: true };
           setPages((prev) =>
             prev.map((p) =>
@@ -416,9 +496,10 @@ export default function App() {
                     ...p,
                     status: 'done',
                     detectedLanguage: 'blank',
+                    ocrEngine: visualOcr ? 'vision' : 'classic',
+                    imageTextLayer: false,
                     dominantFontFamily: 'eb-garamond',
                     paperTintHex: '#FFFFFF',
-                    illustrations: [],
                     textBlocks: [],
                   }
                 : p,
@@ -427,27 +508,39 @@ export default function App() {
           return { ok: true };
         }
 
-        const textBlocks = await recognizePage(
+        const recognitionStart = sample ? performance.now() : 0;
+        const visualResult = visualOcr
+          ? await recognizeVision(rendered.dataUrl, rendered.heightPt, resolveFontKey(fontHint), languageMode)
+          : undefined;
+        if (visualResult && sample) sample.recognitionMs = performance.now() - recognitionStart;
+        const textBlocks = visualResult?.blocks ?? await recognizePage(
           rendered.dataUrl,
           languageMode,
           rendered.pixelWidth,
           rendered.pixelHeight,
           rendered.heightPt,
           resolveFontKey(fontHint),
+          'page',
+          sample,
+          workerIndex,
         );
         if (pdfHandleRef.current !== handle) return { ok: false };
-        if (!textBlocks.length && !rendered.isBlank) {
+        if (!visualResult && !textBlocks.length && !rendered.isBlank) {
+          if (sample) sample.status = 'no-text';
           throw new Error('Nenhum texto encontrado. Confira a página ou tente a leitura detalhada.');
         }
 
+        if (sample) sample.status = visualResult?.kind === 'image' ? 'image' : !textBlocks.length ? 'blank' : 'ok';
         if (!isMountedRef.current) return { ok: true };
         setPages((prev) =>
           prev.map((p) =>
             p.pageNumber === pageNumber
               ? {
                   ...p,
-                  status: 'done',
-                  detectedLanguage: languageMode === 'auto' ? 'Português + inglês' : languageMode,
+                  status: visualResult?.kind === 'image' ? 'image' : 'done',
+                  ocrEngine: visualOcr ? 'vision' : 'classic',
+                  imageTextLayer: visualResult?.kind === 'image' && textBlocks.length > 0,
+                  detectedLanguage: visualOcr ? 'Modelo visual' : languageMode === 'auto' ? 'Português + inglês' : languageMode,
                   dominantFontFamily: resolveFontKey(fontHint),
                   textBlocks,
                 }
@@ -465,16 +558,28 @@ export default function App() {
         );
         setQueueError(message);
         return { ok: false };
+      } finally {
+        if (sample && diagnostic && diagnosticRef.current === diagnostic && isMountedRef.current) {
+          sample.totalMs = performance.now() - started;
+          if (sample.preparationMs === undefined) sample.preparationMs = sample.totalMs;
+          diagnostic.samples.push(sample);
+          setDiagnosticCount(diagnostic.samples.length);
+        }
       }
     },
-    [cachePreviewBounded, fontHint, languageMode, precisionMode, selectedPageNum, targetDpi],
+    [cachePreviewBounded, fontHint, languageMode, precisionMode, selectedPageNum, targetDpi, visualOcr, visionSettings?.folder],
   );
 
   const runPageQueue = useCallback(
     async (pageNumbers: number[]) => {
-      if (!docMeta || isReadingRegion || isRunning || pages.some((page) => page.status === 'processing')) return;
+      const handle = pdfHandleRef.current;
+      if (!handle || !docMeta || isReadingRegion || isRunning || pages.some((page) => page.status === 'processing')) return;
       const resumable = backgroundAvailable && nativeJob?.job.documentId === documentId;
       if (!pageNumbers.length && !resumable) return;
+      if (visualOcr && !visionSettings?.folder) {
+        setQueueError('Escolha a pasta do modelo visual antes de iniciar a leitura.');
+        return;
+      }
 
       pauseRequestedRef.current = false;
       setIsPaused(false);
@@ -493,7 +598,7 @@ export default function App() {
             setNativeTiming(undefined);
             const enhance = precisionMode === 'heavy' || precisionMode === 'balanced';
             await startBackgroundOcr(documentId, sourceFileRef.current, pageNumbers, languageMode,
-              resolveFontKey(fontHint), enhance ? 360 : precisionMode === 'maximum' ? Math.max(260, targetDpi) : targetDpi, enhance);
+              resolveFontKey(fontHint), enhance ? Math.max(360, targetDpi) : precisionMode === 'maximum' ? Math.max(260, targetDpi) : targetDpi, enhance);
           }
         } catch (error) {
           setIsRunning(false);
@@ -505,17 +610,17 @@ export default function App() {
       }
 
       let cursor = 0;
-
-
-      const worker = async () => {
-        while (cursor < pageNumbers.length) {
-          if (pauseRequestedRef.current || !isMountedRef.current) break;
+      const worker = async (workerIndex: number) => {
+        while (cursor < pageNumbers.length && pdfHandleRef.current === handle &&
+          !pauseRequestedRef.current && isMountedRef.current) {
           const pageNum = pageNumbers[cursor++];
-          await processSinglePage(pageNum);
+          await processSinglePage(pageNum, { workerIndex });
         }
       };
 
-      await worker();
+      const workers = Math.min(pageNumbers.length, isDesktop && !visualOcr ? ocrWorkers : 1);
+      await Promise.all(Array.from({ length: workers }, (_, index) => worker(index)));
+      if (pdfHandleRef.current !== handle) return;
       pendingQueueRef.current = pageNumbers.slice(cursor);
 
       if (isMountedRef.current) {
@@ -525,7 +630,7 @@ export default function App() {
         }
       }
     },
-    [docMeta, documentId, isReadingRegion, isRunning, pages, processSinglePage, precisionMode, languageMode, fontHint, targetDpi, nativeJob],
+    [docMeta, documentId, isReadingRegion, isRunning, pages, processSinglePage, precisionMode, languageMode, fontHint, targetDpi, nativeJob, ocrWorkers, visualOcr, visionSettings?.folder],
   );
 
   const handleStartOcr = useCallback(async () => {
@@ -556,13 +661,19 @@ export default function App() {
     setIsPaused(true);
   };
 
-  const handleUpdateTextBlock = (pageNumber: number, blockId: string, patch: Partial<TextBlock>) => {
+  const runReviewOcr = (pageNumber: number, heavy?: boolean) => {
+    rememberPage(pages.find((page) => page.pageNumber === pageNumber));
+    void processSinglePage(pageNumber, { heavy });
+  };
+
+  const handleUpdateTextBlock = (pageNumber: number, blockId: string, patch: Partial<TextBlock>, typing = false) => {
+    rememberPage(pages.find((page) => page.pageNumber === pageNumber), typing ? `${pageNumber}:${blockId}` : undefined);
     setPages((prev) =>
       prev.map((p) =>
         p.pageNumber === pageNumber
           ? {
               ...p,
-              textBlocks: p.textBlocks.map((b) => (b.id === blockId ? { ...b, ...patch, lines: patch.text === undefined ? b.lines : undefined } : b)),
+              textBlocks: p.textBlocks.map((b) => (b.id === blockId ? { ...b, ...patch, lines: patch.text === undefined ? patch.lines ?? b.lines : undefined } : b)),
             }
           : p,
       ),
@@ -570,6 +681,7 @@ export default function App() {
   };
 
   const handleAddTextBlock = (pageNumber: number, block: TextBlock) => {
+    rememberPage(pages.find((page) => page.pageNumber === pageNumber));
     setPages((prev) =>
       prev.map((p) =>
         p.pageNumber === pageNumber
@@ -577,7 +689,7 @@ export default function App() {
               ...p,
               status: 'done',
               errorMessage: undefined,
-              textBlocks: [...p.textBlocks, block],
+              textBlocks: insertBlocksInReadingOrder(p.textBlocks, [block]),
             }
           : p,
       ),
@@ -585,6 +697,7 @@ export default function App() {
   };
 
   const handleDeleteTextBlock = (pageNumber: number, blockId: string) => {
+    rememberPage(pages.find((page) => page.pageNumber === pageNumber));
     setPages((prev) =>
       prev.map((p) =>
         p.pageNumber === pageNumber
@@ -598,6 +711,7 @@ export default function App() {
   };
 
   const handleReplacePageBlocks = (pageNumber: number, nextBlocks: TextBlock[]) => {
+    rememberPage(pages.find((page) => page.pageNumber === pageNumber));
     setPages((prev) =>
       prev.map((p) =>
         p.pageNumber === pageNumber
@@ -612,6 +726,7 @@ export default function App() {
   };
 
   const handleAddIllustration = (pageNumber: number, ill: IllustrationRegion) => {
+    rememberPage(pages.find((page) => page.pageNumber === pageNumber));
     setPages((prev) =>
       prev.map((p) =>
         p.pageNumber === pageNumber
@@ -626,6 +741,7 @@ export default function App() {
   };
 
   const handleDeleteIllustration = (pageNumber: number, illId: string) => {
+    rememberPage(pages.find((page) => page.pageNumber === pageNumber));
     setPages((prev) =>
       prev.map((p) =>
         p.pageNumber === pageNumber
@@ -652,14 +768,18 @@ export default function App() {
         for (const selection of selections) {
           const { box, polygon } = selection;
           try {
-            const rendered = await renderPdfPageForOcr(handle.pdfDoc, pageNumber, 360, true, box, polygon);
+            const rendered = await renderPdfPageForOcr(handle.pdfDoc, pageNumber, Math.max(360, targetDpi), true, box, polygon);
             const heightPt = rendered.heightPt * (box.ymax - box.ymin) / 1000;
             const read = (segmentation: 'paragraph' | 'sparse') => recognizePage(
               rendered.dataUrl, languageMode, rendered.pixelWidth, rendered.pixelHeight,
               heightPt, resolveFontKey(fontHint), segmentation,
             );
-            let blocks = await read('paragraph');
-            if (!blocks.length) blocks = await read('sparse');
+            let blocks: TextBlock[];
+            if (visualOcr) blocks = (await recognizeVision(rendered.dataUrl, heightPt, resolveFontKey(fontHint), languageMode, true)).blocks;
+            else {
+              blocks = await read('paragraph');
+              if (!blocks.length) blocks = await read('sparse');
+            }
             if (!blocks.length) throw new Error('Nenhum texto encontrado. Ajuste a seleção ou digite o trecho manualmente.');
             const id = `recorte-${crypto.randomUUID()}`;
             const merged = mergeOcrRegion(textBlocks, blocks, box, id);
@@ -674,11 +794,13 @@ export default function App() {
           }
         }
         if (pdfHandleRef.current === handle && recovered.length) {
+          rememberPage(targetPage);
           setPages((previous) => previous.map((page) => page.pageNumber === pageNumber ? {
             ...page,
             textBlocks: recovered.reduce((blocks, entry) => mergeOcrRegion(blocks, entry.blocks, entry.box, entry.id), page.textBlocks),
             status: 'done', errorMessage: undefined,
-            detectedLanguage: languageMode === 'auto' ? 'Português + inglês' : languageMode,
+            detectedLanguage: visualOcr ? 'Modelo visual' : languageMode === 'auto' ? 'Português + inglês' : languageMode,
+            ocrEngine: visualOcr ? 'vision' : page.ocrEngine,
           } : page));
         }
         return { added: recovered.length, duplicates, failed };
@@ -686,12 +808,13 @@ export default function App() {
         setIsReadingRegion(false);
       }
     },
-    [fontHint, languageMode, pages],
+    [fontHint, languageMode, pages, rememberPage, targetDpi, visualOcr],
   );
 
   const markImagePage = (pageNumber: number) => {
+    rememberPage(pages.find((page) => page.pageNumber === pageNumber));
     setPages((previous) => previous.map((page) => page.pageNumber === pageNumber
-      ? { ...page, status: 'image', errorMessage: undefined }
+      ? { ...page, status: 'image', imageTextLayer: false, errorMessage: undefined }
       : page));
     setPageActions(null);
     setQueueError(null);
@@ -717,6 +840,36 @@ export default function App() {
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+  };
+
+  const toggleOcrDiagnostics = () => {
+    if (diagnosticRef.current?.collecting) {
+      diagnosticRef.current.collecting = false;
+      setDiagnosing(false);
+      return;
+    }
+    diagnosticRef.current = { collecting: true, startedAt: performance.now(), samples: [] };
+    setDiagnosing(true);
+    setDiagnosticCount(0);
+    setDiagnosticError('');
+  };
+
+  const exportOcrDiagnostics = async () => {
+    const diagnostic = diagnosticRef.current;
+    if (!docMeta || !diagnostic?.samples.length) return;
+    setDiagnosticError('');
+    const report = formatOcrDiagnostics(diagnostic.samples, {
+      version: appVersion,
+      platform: navigator.platform,
+      logicalProcessors: navigator.hardwareConcurrency,
+      pageCount: docMeta.totalPages,
+      fileSizeBytes: docMeta.fileSizeBytes,
+    });
+    try {
+      await triggerDownload(new Blob([report], { type: 'text/plain;charset=utf-8' }), 'LeitorOCR-diagnostico-ocr.txt');
+    } catch {
+      setDiagnosticError('Não foi possível salvar o diagnóstico.');
+    }
   };
 
   const handleExportPdf = async (mode: ExportMode) => {
@@ -758,7 +911,7 @@ export default function App() {
     const content = pages
       .map(
         (p) =>
-          `=== Página ${p.pageNumber} ===\n\n${p.status === 'image' ? '[Página com imagem]' : p.status === 'done' ? p.textBlocks.map((b) => b.text).join('\n\n') : '[OCR pendente ou com falha]'}`,
+          `=== Página ${p.pageNumber} ===\n\n${p.status === 'image' ? ['[Página com imagem]', ...(p.imageTextLayer ? p.textBlocks.map((block) => block.text) : [])].join('\n\n') : p.status === 'done' ? p.textBlocks.map((b) => b.text).join('\n\n') : '[OCR pendente ou com falha]'}`,
       )
       .join('\n\n\n');
 
@@ -776,13 +929,85 @@ export default function App() {
     setSelectedPageNum(page);
     if (window.matchMedia('(max-width: 1023px)').matches) inspectorRef.current?.scrollIntoView();
   };
-  const busy = isReadingRegion || isOpeningPdf || isExporting || isRunning || pages.some((page) => page.status === 'processing');
+  const busy = reviewingVisual || configuringVision || isReadingRegion || isOpeningPdf || isExporting || isRunning || pages.some((page) => page.status === 'processing');
+  const canStartPending = isPaused && (backgroundAvailable || pendingQueueRef.current.length > 0) ||
+    pages.some((page) => page.status === 'pending' && page.pageNumber >= rangeStart && page.pageNumber <= rangeEnd);
+
+  const undoReview = () => {
+    if (busy) return;
+    const snapshot = takeUndo();
+    if (!snapshot) return;
+    setPages((previous) => previous.map((page) => page.pageNumber === snapshot.pageNumber
+      ? { ...page, ...snapshot, errorMessage: snapshot.errorMessage, imageTextLayer: snapshot.imageTextLayer, ocrEngine: snapshot.ocrEngine, visualReview: snapshot.visualReview } : page));
+    setQueueError(null);
+    setOnlyErrors(false);
+    selectPage(snapshot.pageNumber);
+  };
   const timingLabel = nativeTiming && [
     nativeTiming.copyMs !== undefined ? `Cópia inicial: ${(nativeTiming.copyMs / 1000).toFixed(1)} s` : null,
     nativeTiming.pageMs !== undefined ? `Média de processamento: ${(nativeTiming.pageMs / 1000).toFixed(1)} s por página` : null,
   ].filter(Boolean).join(' · ');
   const activePage = pages.find((p) => p.pageNumber === selectedPageNum) ?? null;
-  const reviewPages = onlyErrors ? pages.filter((page) => page.status === 'error') : pages;
+  const markedVisualPages = isDesktop ? pages.filter(({ visualReview }) =>
+    visualReview?.state === 'marked' || visualReview?.state === 'error') : [];
+
+  const toggleVisualReview = (page: PageOcrResult) => {
+    rememberPage(page);
+    setPages((previous) => previous.map((item) => item.pageNumber === page.pageNumber
+      ? { ...item, visualReview: item.visualReview ? undefined : { state: 'marked' } } : item));
+    setPageActions(null);
+  };
+
+  const runVisualReview = async () => {
+    const handle = pdfHandleRef.current;
+    if (!handle || !visionSettings?.folder || busy || !markedVisualPages.length) return;
+    pauseRequestedRef.current = false;
+    setReviewingVisual(true);
+    try {
+      for (const page of markedVisualPages) {
+        if (pauseRequestedRef.current || pdfHandleRef.current !== handle) break;
+        try {
+          const dpi = Math.max(300, targetDpi);
+          const rendered = await renderPdfPageForOcr(handle.pdfDoc, page.pageNumber, dpi);
+          const result = await recognizeVision(rendered.dataUrl, rendered.heightPt, resolveFontKey(fontHint), languageMode, false, true);
+          if (pdfHandleRef.current !== handle) break;
+          setPages((previous) => previous.map((item) => item.pageNumber === page.pageNumber
+            ? { ...item, visualReview: { state: 'ready', candidates: result.blocks } } : item));
+        } catch (error) {
+          if (pdfHandleRef.current !== handle) break;
+          setPages((previous) => previous.map((item) => item.pageNumber === page.pageNumber
+            ? { ...item, visualReview: { state: 'error', error: error instanceof Error ? error.message : 'Falha na revisão visual.' } } : item));
+        }
+      }
+    } finally {
+      setReviewingVisual(false);
+    }
+  };
+
+  const decideVisualLine = (page: PageOcrResult, candidate: TextBlock, action: 'apply' | 'dismiss') => {
+    if (busy || !page.visualReview?.candidates) return;
+    rememberPage(page);
+    const added = { ...candidate, id: `revisao-${crypto.randomUUID()}` };
+    setPages((previous) => previous.map((item) => {
+      if (item.pageNumber !== page.pageNumber || item.visualReview?.state !== 'ready') return item;
+      const visualReview = { ...item.visualReview, candidates: item.visualReview.candidates?.filter(({ id }) => id !== candidate.id) };
+      if (action === 'dismiss') return { ...item, visualReview };
+      const { same, match } = compareVisualLine(candidate, item.textBlocks);
+      if (same) return { ...item, visualReview };
+      const textBlocks = match
+        ? item.textBlocks.map((block) => {
+          if (block.id !== match.block.id) return block;
+          if (match.lineIndex === undefined) return { ...block, text: candidate.text, lines: undefined };
+          const lines = block.lines?.map((line, index) => index === match.lineIndex ? { ...line, text: candidate.text } : line);
+          return { ...block, lines, text: lines?.map(({ text }) => text).join(' ') ?? block.text };
+        })
+        : insertBlocksInReadingOrder(item.textBlocks, [added]);
+      return { ...item, textBlocks, visualReview, status: 'done', imageTextLayer: false, errorMessage: undefined };
+    }));
+  };
+
+  const translationOpen = isDesktop && !!documentId && translationDocument === documentId;
+  const reviewPages = onlyErrors && !translationOpen ? pages.filter((page) => page.status === 'error') : pages;
   const previousPage = reviewPages.reduce<number | undefined>((previous, page) =>
     page.pageNumber < selectedPageNum ? page.pageNumber : previous, undefined);
   const nextPage = reviewPages.find((page) => page.pageNumber > selectedPageNum)?.pageNumber;
@@ -1075,6 +1300,38 @@ export default function App() {
                 </div>
               )}
 
+              {isDesktop && <div className="space-y-2 rounded-lg border border-slate-200 p-2.5 text-xs">
+                <label className="flex items-center justify-between gap-2 font-medium">
+                  Motor de leitura
+                  <select value={ocrEngine} disabled={busy || configuringVision} onChange={(event) => {
+                    const engine = event.target.value;
+                    setOcrEngine(engine);
+                    if (engine === 'classic') void window.leitorocrVision?.stop();
+                  }} className="min-h-9 rounded border border-slate-200 px-2">
+                    <option value="classic">Tesseract</option>
+                    <option value="vision">IA visual local (leitura direta)</option>
+                  </select>
+                </label>
+                <details>
+                  <summary className="cursor-pointer font-medium">Configurar IA visual</summary>
+                  <div className="mt-2 space-y-2">
+                  <button type="button" disabled={busy} onClick={() => void configureVision()}
+                    className="min-h-9 rounded border border-slate-200 px-2 font-medium disabled:opacity-50">
+                    Escolher pasta do modelo
+                  </button>
+                  <p title={visionSettings?.folder} className="truncate text-slate-600">
+                    {visionSettings?.folder || 'Adicione o modelo GGUF e o mmproj na mesma pasta.'}
+                  </p>
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={!!visionSettings?.cpu} disabled={busy || configuringVision}
+                      onChange={(event) => void configureVision(event.currentTarget.checked)} />
+                    Usar apenas o processador
+                  </label>
+                  {visionError && <p role="alert" className="break-words text-red-700">{visionError}</p>}
+                  </div>
+                </details>
+              </div>}
+
               {docMeta && <details className="text-xs text-slate-700">
                 <summary className="cursor-pointer py-2 font-semibold">Configurações de leitura</summary>
                 <div className="space-y-3">
@@ -1148,6 +1405,9 @@ export default function App() {
                       <option value={180}>180 DPI</option>
                       <option value={200}>200 DPI</option>
                       <option value={250}>250 DPI</option>
+                      <option value={300}>300 DPI</option>
+                      <option value={450}>450 DPI</option>
+                      <option value={600}>600 DPI</option>
                     </select>
                   </label>
 
@@ -1188,10 +1448,23 @@ export default function App() {
                     </label>
                   </div>
 
+                  {isDesktop && !visualOcr && (
+                    <label className="flex items-center justify-between gap-2 text-xs font-medium text-slate-700">
+                      Páginas em paralelo
+                      <select value={ocrWorkers} disabled={busy}
+                        onChange={(event) => setOcrWorkers(Number(event.target.value))}
+                        className="h-9 rounded-lg border border-slate-200 bg-white px-2 disabled:opacity-50">
+                        {ocrWorkerOptions.map((count) => (
+                          <option key={count} value={count}>{count} {count === 1 ? 'página' : 'páginas'}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
                   {!isRunning ? (
                     <button
                       type="button"
-                      disabled={busy || (!isPaused && !pages.some((page) => page.status === 'pending'))}
+                      disabled={busy || !canStartPending}
                       onClick={() => void handleStartOcr()}
                       className="w-full h-10 px-4 text-xs font-medium text-white bg-blue-700 rounded-lg hover:bg-blue-800 transition-colors inline-flex items-center justify-center gap-2"
                     >
@@ -1208,6 +1481,125 @@ export default function App() {
                       <Pause className="w-3.5 h-3.5" />
                       {preparingBackground ? 'Preparando PDF para segundo plano…' : 'Pausar fila'}
                     </button>
+                  )}
+
+                  {isDesktop && (reviewingVisual || markedVisualPages.length > 0) && (
+                    <div className="space-y-1 text-xs">
+                      {reviewingVisual ? (
+                        <button type="button" onClick={() => { pauseRequestedRef.current = true; }}
+                          className="min-h-9 w-full rounded border border-blue-300 bg-blue-50 px-2 text-blue-900">
+                          Pausar revisão depois desta página
+                        </button>
+                      ) : (
+                        <button type="button" disabled={busy || !visionSettings?.folder} onClick={() => void runVisualReview()}
+                          className="min-h-9 w-full rounded border border-blue-300 bg-blue-50 px-2 text-blue-900 disabled:opacity-50">
+                          Revisar marcadas com IA ({markedVisualPages.length})
+                        </button>
+                      )}
+                      {!visionSettings?.folder && <p className="text-slate-600">Escolha a pasta em Configurar IA visual.</p>}
+                    </div>
+                  )}
+
+                  <section aria-label="Lista de páginas" className="overflow-hidden rounded-lg border border-slate-200">
+                    <form className="flex items-center gap-2 border-b px-3 py-2 text-xs" onSubmit={(event) => {
+                      event.preventDefault();
+                      const page = pageJumpRef.current?.valueAsNumber;
+                      if (page && page >= 1 && page <= docMeta.totalPages) selectPage(page);
+                    }}>
+                      <input ref={pageJumpRef} type="number" min={1} max={docMeta.totalPages} required
+                        aria-label="Número da página" placeholder="Página" className="w-20 rounded border px-2 py-1.5" />
+                      <button className="rounded bg-slate-100 px-2 py-1.5">Ir</button>
+                      <label className="ml-auto flex items-center gap-1.5">
+                        <input type="checkbox" checked={onlyErrors} onChange={(event) => setOnlyErrors(event.target.checked)} />
+                        Só erros
+                      </label>
+                    </form>
+                    {/* Compact Page Queue Table */}
+                    <div className="max-h-48 lg:max-h-72 overflow-y-auto divide-y divide-slate-100">
+                      {reviewPages.map((p) => {
+                        const isSelected = p.pageNumber === selectedPageNum;
+                        const status = { done: 'Concluída', processing: 'Lendo…', error: 'Erro', pending: 'Na fila', image: 'Imagem' }[p.status];
+                        const expanded = pageActions === p.pageNumber;
+                        const retry = (heavy: boolean) => {
+                          setPageActions(null);
+                          if (!busy) runReviewOcr(p.pageNumber, heavy);
+                        };
+                        return (
+                          <div key={p.pageNumber} className={isSelected ? 'bg-blue-50/70' : ''}>
+                            <div className="flex items-center">
+                              <button type="button" onClick={() => selectPage(p.pageNumber)}
+                                className="min-h-11 flex-1 px-3 text-left text-xs font-medium hover:bg-slate-50">
+                                Pág. {String(p.pageNumber).padStart(3, '0')}
+                              </button>
+                              <button type="button" aria-expanded={expanded}
+                                aria-label={`${status} · ações da página ${p.pageNumber}`}
+                                onClick={() => setPageActions(expanded ? null : p.pageNumber)}
+                                className={`flex min-h-11 items-center gap-1.5 px-3 text-xs ${p.status === 'error' ? 'text-red-700' : 'text-slate-600'}`}>
+                                {p.status === 'error' && <AlertCircle className="h-4 w-4" />}
+                                {p.status === 'image' && <ImageIcon className="h-4 w-4 text-blue-700" />}
+                                {p.status === 'done' && <CheckCircle2 className="h-4 w-4 text-emerald-600" />}
+                                {p.status === 'processing' && <Loader2 className="h-4 w-4 animate-spin" />}
+                                {status}
+                                {isDesktop && p.visualReview && <Sparkles className="h-3.5 w-3.5 text-blue-700"
+                                  aria-label={p.visualReview.state === 'ready' ? 'Revisão visual pronta' : 'Marcada para revisão visual'} />}
+                                <MoreHorizontal className="h-4 w-4" />
+                              </button>
+                            </div>
+                            {expanded && (
+                              <div className="grid gap-1 px-2 pb-2 text-xs">
+                                <button type="button" disabled={busy} onClick={() => retry(false)}
+                                  className="flex min-h-10 items-center gap-2 rounded bg-slate-100 px-2 text-left disabled:opacity-50">
+                                  <RefreshCw className="h-4 w-4" /> Reprocessar página {p.pageNumber}
+                                </button>
+                                <button type="button" disabled={busy} onClick={() => retry(true)}
+                                  className="flex min-h-10 items-center gap-2 rounded bg-blue-100 px-2 text-left disabled:opacity-50">
+                                  <Zap className="h-4 w-4" /> Leitura detalhada da página {p.pageNumber}
+                                </button>
+                                {isDesktop && <button type="button" disabled={busy} onClick={() => toggleVisualReview(p)}
+                                  className="flex min-h-10 items-center gap-2 rounded bg-blue-50 px-2 text-left disabled:opacity-50">
+                                  <Sparkles className="h-4 w-4" /> {p.visualReview ? 'Remover marca de revisão visual' : 'Marcar para revisão visual'}
+                                </button>}
+                                {p.status !== 'image' && (
+                                  <button type="button" disabled={busy} onClick={() => markImagePage(p.pageNumber)}
+                                    className="flex min-h-10 items-center gap-2 rounded bg-slate-100 px-2 text-left disabled:opacity-50">
+                                    <ImageIcon className="h-4 w-4" /> Marcar página {p.pageNumber} como imagem
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+
+                  {isDesktop && (
+                    <details className="rounded-lg border border-slate-200 p-2.5 text-xs">
+                      <summary className="cursor-pointer font-medium text-slate-900">
+                        Diagnóstico do OCR{diagnosing ? ' · coletando' : diagnosticCount ? ` · ${diagnosticCount} tentativas` : ''}
+                      </summary>
+                      <div className="mt-2 space-y-2">
+                        <p className="text-slate-600">
+                          Inicie a coleta e processe algumas páginas. O relatório registra tempos e configurações.
+                        </p>
+                        <div className="flex flex-wrap gap-2">
+                          <button type="button" disabled={busy} onClick={toggleOcrDiagnostics}
+                            className="min-h-10 rounded-lg border px-2 font-medium disabled:opacity-40">
+                            {diagnosing ? 'Encerrar diagnóstico' : diagnosticCount ? 'Iniciar novo diagnóstico' : 'Iniciar diagnóstico'}
+                          </button>
+                          <button type="button" disabled={busy || !diagnosticCount} onClick={() => void exportOcrDiagnostics()}
+                            className="min-h-10 rounded-lg border px-2 font-medium disabled:opacity-40">
+                            Exportar diagnóstico TXT
+                          </button>
+                        </div>
+                        {(diagnosing || diagnosticCount > 0) && (
+                          <p role="status" className="text-slate-600">
+                            {diagnosing ? 'Coletando' : 'Coleta encerrada'} · {diagnosticCount} tentativas registradas
+                          </p>
+                        )}
+                        {diagnosticError && <p role="alert" className="text-red-700">{diagnosticError}</p>}
+                      </div>
+                    </details>
                   )}
 
                   {hasExportablePages && (
@@ -1268,72 +1660,6 @@ export default function App() {
               )}
             </div>
 
-            {docMeta && (
-              <form className="flex items-center gap-2 border-b px-3 py-2 text-xs" onSubmit={(event) => {
-                event.preventDefault();
-                const page = pageJumpRef.current?.valueAsNumber;
-                if (page && page >= 1 && page <= docMeta.totalPages) selectPage(page);
-              }}>
-                <input ref={pageJumpRef} type="number" min={1} max={docMeta.totalPages} required
-                  aria-label="Número da página" placeholder="Página" className="w-20 rounded border px-2 py-1.5" />
-                <button className="rounded bg-slate-100 px-2 py-1.5">Ir</button>
-                <label className="ml-auto flex items-center gap-1.5">
-                  <input type="checkbox" checked={onlyErrors} onChange={(event) => setOnlyErrors(event.target.checked)} />
-                  Só erros
-                </label>
-              </form>
-            )}
-            {/* Compact Page Queue Table */}
-            <div className="max-h-40 lg:max-h-none lg:min-h-40 lg:flex-1 overflow-y-auto divide-y divide-slate-100">
-              {reviewPages.map((p) => {
-                const isSelected = p.pageNumber === selectedPageNum;
-                const status = { done: 'Concluída', processing: 'Lendo…', error: 'Erro', pending: 'Na fila', image: 'Imagem' }[p.status];
-                const expanded = pageActions === p.pageNumber;
-                const retry = (heavy: boolean) => {
-                  setPageActions(null);
-                  if (!busy) void processSinglePage(p.pageNumber, { heavy });
-                };
-                return (
-                  <div key={p.pageNumber} className={isSelected ? 'bg-blue-50/70' : ''}>
-                    <div className="flex items-center">
-                      <button type="button" onClick={() => selectPage(p.pageNumber)}
-                        className="min-h-11 flex-1 px-3 text-left text-xs font-medium hover:bg-slate-50">
-                        Pág. {String(p.pageNumber).padStart(3, '0')}
-                      </button>
-                      <button type="button" aria-expanded={expanded}
-                        aria-label={`${status} · ações da página ${p.pageNumber}`}
-                        onClick={() => setPageActions(expanded ? null : p.pageNumber)}
-                        className={`flex min-h-11 items-center gap-1.5 px-3 text-xs ${p.status === 'error' ? 'text-red-700' : 'text-slate-600'}`}>
-                        {p.status === 'error' && <AlertCircle className="h-4 w-4" />}
-                        {p.status === 'image' && <ImageIcon className="h-4 w-4 text-blue-700" />}
-                        {p.status === 'done' && <CheckCircle2 className="h-4 w-4 text-emerald-600" />}
-                        {p.status === 'processing' && <Loader2 className="h-4 w-4 animate-spin" />}
-                        {status}
-                        <MoreHorizontal className="h-4 w-4" />
-                      </button>
-                    </div>
-                    {expanded && (
-                      <div className="grid gap-1 px-2 pb-2 text-xs">
-                        <button type="button" disabled={busy} onClick={() => retry(false)}
-                          className="flex min-h-10 items-center gap-2 rounded bg-slate-100 px-2 text-left disabled:opacity-50">
-                          <RefreshCw className="h-4 w-4" /> Reprocessar página {p.pageNumber}
-                        </button>
-                        <button type="button" disabled={busy} onClick={() => retry(true)}
-                          className="flex min-h-10 items-center gap-2 rounded bg-blue-100 px-2 text-left disabled:opacity-50">
-                          <Zap className="h-4 w-4" /> Leitura detalhada da página {p.pageNumber}
-                        </button>
-                        {p.status !== 'image' && (
-                          <button type="button" disabled={busy} onClick={() => markImagePage(p.pageNumber)}
-                            className="flex min-h-10 items-center gap-2 rounded bg-slate-100 px-2 text-left disabled:opacity-50">
-                            <ImageIcon className="h-4 w-4" /> Marcar página {p.pageNumber} como imagem
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
           </aside>
 
           {/* Main Inspection Viewport */}
@@ -1415,27 +1741,105 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              <PageInspector
-                key={activePage.pageNumber}
-                page={activePage}
-                viewMode={inspectorView}
-                setViewMode={setInspectorView}
-                previousPage={previousPage}
-                nextPage={nextPage}
-                errorsOnly={onlyErrors}
-                onSelectPage={selectPage}
-                queueBusy={busy}
-                globalFontOverride={globalFontOverride}
-                onUpdateTextBlock={handleUpdateTextBlock}
-                onAddTextBlock={handleAddTextBlock}
-                onDeleteTextBlock={handleDeleteTextBlock}
-                onReplacePageBlocks={handleReplacePageBlocks}
-                onAddIllustration={handleAddIllustration}
-                onDeleteIllustration={handleDeleteIllustration}
-                onOcrCropRegions={handleOcrCropRegions}
-                onReprocessPage={(pNum) => void processSinglePage(pNum)}
-                onHeavyReprocessPage={(pNum) => void processSinglePage(pNum, { heavy: true })}
-              />
+              translationOpen && documentId && docMeta ? (
+                <TranslationEditor
+                  key={documentId}
+                  documentId={documentId}
+                  page={activePage}
+                  pages={pages}
+                  previousPage={previousPage}
+                  nextPage={nextPage}
+                  busy={busy}
+                  onSelectPage={selectPage}
+                  onExit={() => setTranslationDocument(null)}
+                  onDownloadText={(text) => triggerDownload(
+                    new Blob([text], { type: 'text/plain;charset=utf-8' }),
+                    `${docMeta.fileName.replace(/\.pdf$/i, '')}_traduzido_pt-BR.txt`,
+                  )}
+                  onDownloadPdf={async (translatedPages) => {
+                    const handle = pdfHandleRef.current;
+                    if (!handle) return;
+                    setIsExporting(true);
+                    try {
+                      const pdf = await buildFaithfulPdf({
+                        pdfProxy: handle.pdfDoc,
+                        pages: translatedPages,
+                        mode: 'reconstructed',
+                        globalFontOverride: 'auto',
+                      });
+                      await triggerDownload(new Blob([pdf as Uint8Array<ArrayBuffer>], { type: 'application/pdf' }),
+                        `${docMeta.fileName.replace(/\.pdf$/i, '')}_traduzido_pt-BR.pdf`);
+                    } finally {
+                      setIsExporting(false);
+                    }
+                  }}
+                />
+              ) : (
+                <>
+                {isDesktop && activePage.visualReview && <details
+                  className="shrink-0 border-b border-blue-200 bg-blue-50 px-3 py-2 text-xs">
+                  <summary className="cursor-pointer font-semibold text-blue-900">
+                    Revisão visual · {activePage.visualReview.state === 'ready' ? 'Conferir sugestões'
+                      : activePage.visualReview.state === 'error' ? 'Falha na leitura' : 'Marcada'}
+                  </summary>
+                  {activePage.visualReview.error && <p role="alert" className="mt-2 break-words text-red-700">{activePage.visualReview.error}</p>}
+                  {activePage.visualReview.state === 'ready' && (() => {
+                    const suggestions = (activePage.visualReview.candidates ?? [])
+                      .map((candidate) => ({ candidate, ...compareVisualLine(candidate, activePage.textBlocks) })).filter(({ same }) => !same);
+                    return suggestions.length ? (
+                      <ul className="mt-2 max-h-52 space-y-2 overflow-y-auto">
+                        {suggestions.map(({ candidate, match }) => (
+                          <li key={candidate.id} className="space-y-1 rounded border border-blue-100 bg-white p-2">
+                            <p className="break-words"><b>OCR</b> {match?.text ?? 'Sem linha correspondente'}</p>
+                            <p className="break-words"><b>IA</b> {candidate.text}</p>
+                            <div className="flex flex-wrap gap-2">
+                              <button type="button" disabled={busy} onClick={() => decideVisualLine(activePage, candidate, 'apply')}
+                                className="min-h-8 rounded border px-2">{match ? 'Aplicar correção' : 'Inserir linha'}</button>
+                              <button type="button" disabled={busy} onClick={() => decideVisualLine(activePage, candidate, 'dismiss')}
+                                className="min-h-8 rounded border px-2">Descartar</button>
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : <p className="mt-2">A revisão terminou sem sugestões pendentes.</p>;
+                  })()}
+                </details>}
+                <PageInspector
+                  key={activePage.pageNumber}
+                  headerAction={isDesktop && documentId && completedPagesCount > 0 && (
+                    <button type="button" disabled={busy} onClick={() => {
+                      setOnlyErrors(false);
+                      setTranslationDocument(documentId);
+                    }} className="min-h-9 rounded-lg bg-blue-700 px-3 text-xs font-medium text-white disabled:opacity-40">
+                      Edição em português
+                    </button>
+                  )}
+                  page={activePage}
+                  viewMode={inspectorView}
+                  setViewMode={setInspectorView}
+                  previousPage={previousPage}
+                  nextPage={nextPage}
+                  errorsOnly={onlyErrors}
+                  onSelectPage={selectPage}
+                  queueBusy={busy}
+                  globalFontOverride={globalFontOverride}
+                  onUpdateTextBlock={handleUpdateTextBlock}
+                  onAddTextBlock={handleAddTextBlock}
+                  onDeleteTextBlock={handleDeleteTextBlock}
+                  onReplacePageBlocks={handleReplacePageBlocks}
+                  onMarkImagePage={markImagePage}
+                  onAddIllustration={handleAddIllustration}
+                  onDeleteIllustration={handleDeleteIllustration}
+                  onOcrCropRegions={handleOcrCropRegions}
+                  undoCount={undoCount}
+                  onUndo={undoReview}
+                  onEndTextEdit={endTextEdit}
+                  onStartPendingOcr={canStartPending ? () => void handleStartOcr() : undefined}
+                  onReprocessPage={runReviewOcr}
+                  onHeavyReprocessPage={(pNum) => runReviewOcr(pNum, true)}
+                />
+                </>
+              )
             )}
           </section>
         </main>
