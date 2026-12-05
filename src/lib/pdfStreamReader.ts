@@ -1,3 +1,4 @@
+import { attenuateWatermark } from './watermark';
 import type { NormalizedBox, OcrSelection } from '../types/ocr';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
@@ -90,6 +91,7 @@ export function ocrPixelLimit(dpi: number, enhanced: boolean): number {
 
 export interface RenderedPageBitmap {
   dataUrl: string;
+  filteredDataUrl?: string;
   mimeType: 'image/jpeg' | 'image/png';
   pixelWidth: number;
   pixelHeight: number;
@@ -128,6 +130,7 @@ export async function renderPdfPageForOcr(
   heavyEnhance = false,
   region?: NormalizedBox,
   polygon?: OcrSelection['polygon'],
+  includeFiltered = false,
 ): Promise<RenderedPageBitmap> {
   const page = await pdfDoc.getPage(pageNumber);
   const baseViewport = page.getViewport({ scale: 1 });
@@ -194,10 +197,18 @@ export async function renderPdfPageForOcr(
 
     const isBlank = !region && detectBlankCanvas(ctx, canvas.width, canvas.height);
     const jpegQuality = heavyEnhance ? 0.94 : targetDpi <= 220 ? 0.84 : 0.89;
-    const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
+    const dataUrl = canvas.toDataURL('image/jpeg', includeFiltered ? 0.94 : jpegQuality);
+    let filteredDataUrl: string | undefined;
+    if (includeFiltered) {
+      const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      attenuateWatermark(pixels.data);
+      ctx.putImageData(pixels, 0, 0);
+      filteredDataUrl = canvas.toDataURL('image/jpeg', 0.94);
+    }
 
     const result: RenderedPageBitmap = {
       dataUrl,
+      filteredDataUrl,
       mimeType: 'image/jpeg',
       pixelWidth: canvas.width,
       pixelHeight: canvas.height,

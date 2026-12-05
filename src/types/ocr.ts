@@ -60,7 +60,11 @@ export interface OcrSelection {
   polygon?: ReadonlyArray<{ x: number; y: number }>;
 }
 
-export type VisualReview = { state: 'marked' | 'ready' | 'error'; candidates?: TextBlock[]; error?: string; reason?: string };
+export type VisualCandidate = TextBlock & {
+  comparison?: { source: 'both' | 'original' | 'filtered'; originalText?: string };
+};
+
+export type VisualReview = { state: 'marked' | 'ready' | 'error'; candidates?: VisualCandidate[]; error?: string; reason?: string };
 
 export interface PageOcrResult {
   pageNumber: number;

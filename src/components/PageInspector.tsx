@@ -70,7 +70,7 @@ interface PageInspectorProps {
   onDeleteIllustration?: (pageNumber: number, illId: string) => void;
   onToggleReview?: () => void;
   onReadVisualRegions?: PageInspectorProps['onOcrCropRegions'];
-  onOcrCropRegions?: (pageNumber: number, selections: OcrSelection[]) => Promise<{
+  onOcrCropRegions?: (pageNumber: number, selections: OcrSelection[], textOverImage?: boolean) => Promise<{
     added: number;
     duplicates: number;
     failed: { selection: OcrSelection; message: string }[];
@@ -382,13 +382,13 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
     setCropNotice(null);
   };
 
-  const handleRunCropOcr = async (withAi = false) => {
+  const handleRunCropOcr = async (withAi = false, textOverImage = false) => {
     const read = withAi ? onReadVisualRegions : onOcrCropRegions;
     if (!selections.length || queueBusy || isReadingCrop || !read) return;
     setCropNotice(null);
     setIsReadingCrop(true);
     try {
-      const { added, duplicates, failed } = await read(page.pageNumber, selections);
+      const { added, duplicates, failed } = await read(page.pageNumber, selections, textOverImage);
       setSelections(failed.map(({ selection }) => selection));
       if (!failed.length) setPointerTool('inspect');
       const messages = [
@@ -809,6 +809,12 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                 onClick={() => void handleRunCropOcr(true)}
                 className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-blue-300 bg-white px-3 text-xs font-medium text-blue-800 disabled:opacity-50">
                 <Sparkles className="size-4" /> Ler seleção com IA
+              </button>}
+              {onReadVisualRegions && <button type="button" disabled={queueBusy || isReadingCrop || isDrawing}
+                onClick={() => void handleRunCropOcr(true, true)}
+                title="Comparar a leitura por IA com e sem atenuação do fundo"
+                className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-blue-300 bg-white px-3 text-xs font-medium text-blue-800 disabled:opacity-50">
+                <ImageIcon className="size-4" /> Texto sobre imagem
               </button>}
               {selections.length === 1 && onAddTextBlock && <>
               <button

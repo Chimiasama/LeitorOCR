@@ -332,6 +332,38 @@ try {
   await expect(page.getByText('Abra Conferir sugestões para revisar as linhas encontradas.')).toBeVisible();
   await expect(field).toHaveValue(initialText);
 
+  await app.evaluate(({ ipcMain }) => {
+    const images = [];
+    globalThis.watermarkImages = images;
+    ipcMain.removeHandler('vision:recognize');
+    ipcMain.handle('vision:recognize', (_event, image, crop, _language, review) => {
+      if (!crop || !review) throw new Error('O modo deve usar a leitura detalhada do recorte.');
+      images.push(image);
+      const text = images.length === 1 ? 'Leitura pela imagem original.' : 'Leitura com o fundo atenuado.';
+      return JSON.stringify([{ bbox_2d: [100, 40, 900, 180], text }]);
+    });
+  });
+  await page.getByRole('button', { name: 'Recuperar trecho', exact: true }).click();
+  await selectionScan.scrollIntoViewIfNeeded();
+  const watermarkArea = await selectionScan.boundingBox();
+  await page.mouse.move(watermarkArea.x + watermarkArea.width * 0.15, watermarkArea.y + watermarkArea.height * 0.26);
+  await page.mouse.down();
+  await page.mouse.move(watermarkArea.x + watermarkArea.width * 0.58, watermarkArea.y + watermarkArea.height * 0.33, { steps: 6 });
+  await page.mouse.up();
+  await page.getByRole('button', { name: 'Texto sobre imagem', exact: true }).click();
+  await expect(page.getByText('Abra Conferir sugestões para revisar as linhas encontradas.')).toBeVisible();
+  assert.ok(await app.evaluate(() => globalThis.watermarkImages.length === 2 &&
+    globalThis.watermarkImages[0] !== globalThis.watermarkImages[1]));
+  const visualSuggestions = page.getByText('Revisão visual · Conferir sugestões', { exact: true });
+  if (!await visualSuggestions.locator('..').evaluate((details) => details.hasAttribute('open'))) {
+    await visualSuggestions.click();
+  }
+  const variants = page.getByRole('listitem').filter({ hasText: 'Leitura com o fundo atenuado.' });
+  await expect(variants).toContainText('Leitura pela imagem original.');
+  await expect(variants.getByRole('button', { name: 'Usar leitura original' })).toBeVisible();
+  await expect(field).toHaveValue(initialText);
+  await variants.getByRole('button', { name: 'Descartar', exact: true }).click();
+
   await editionButton.click();
   await page.getByRole('combobox', { name: 'Motor da tradução' }).selectOption('ai');
   await page.getByRole('button', { name: 'Traduzir página', exact: true }).click();

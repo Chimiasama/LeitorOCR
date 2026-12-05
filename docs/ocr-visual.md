@@ -17,3 +17,5 @@ A leitura visual também responde à leitura detalhada e ao OCR de áreas marcad
 **Buscar e revisar problemas com IA** procura sinais de extração incorreta e volta à imagem automaticamente. Se a citação suspeita corresponder a um único bloco, o app relê a região com margem e maior resolução. Quando a posição é ambígua, a releitura abrange a página. Use **Só revisão por IA** para localizar as sugestões na lista.
 
 Para recuperar um parágrafo ausente, abra **Recuperar trecho**, desenhe a seleção e clique em **Ler seleção com IA**. Confira as linhas sugeridas antes de inseri-las. **Revisão IA**, na barra da página, permite marcar páginas manualmente para a releitura em lote.
+
+Para texto sobre uma marca-d’água ou ilustração, desenhe um recorte e use **Texto sobre imagem**. O app lê o original e uma cópia temporária com o fundo colorido atenuado. Em **Conferir sugestões** ele mostra quando as duas leituras coincidem e permite escolher entre elas quando divergem. A arte do PDF permanece intacta. Para fundos escuros ou em escala de cinza, use recortes mais estreitos e confira as sugestões contra a imagem.

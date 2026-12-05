@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { attenuateWatermark } from '../src/lib/watermark';
+import { compareWatermarkReadings } from '../src/lib/visualReview';
 import { parseVisionOutput } from '../src/lib/visionOcr';
 
 const parse = (output: string) => parseVisionOutput(output, 800, 'eb-garamond');
@@ -48,4 +50,25 @@ test('review matches individual lines without overwriting a neighboring column',
   };
   assert.equal(compareVisualLine(candidate, [paragraph]).match?.lineIndex, 1);
   assert.equal(compareVisualLine(candidate, [candidate]).same, true);
+});
+
+
+test('watermark comparison pairs only overlapping lines and preserves conflicting readings', () => {
+  const original = parse('[{"bbox_2d":[100,50,450,95],"text":"Garau"},{"bbox_2d":[550,50,950,95],"text":"Só no original"}]').blocks;
+  const filtered = parse('[{"bbox_2d":[100,52,450,94],"text":"Garou"},{"bbox_2d":[100,120,450,165],"text":"Linha recuperada"}]').blocks;
+  const candidates = compareWatermarkReadings(original, filtered);
+  const conflict = candidates.find(({ text }) => text === 'Garou');
+  assert.deepEqual(conflict?.comparison, { source: 'filtered', originalText: 'Garau' });
+  assert.equal(candidates.find(({ text }) => text === 'Só no original')?.comparison?.source, 'original');
+  assert.equal(candidates.find(({ text }) => text === 'Linha recuperada')?.comparison?.source, 'filtered');
+  assert.equal(compareWatermarkReadings(filtered, filtered)[0].comparison?.source, 'both');
+});
+
+test('watermark processing brightens warm backgrounds and retains dark neutral ink', () => {
+  const pixels = new Uint8ClampedArray([150, 110, 105, 255, 70, 69, 67, 255, 235, 233, 229, 255]);
+  attenuateWatermark(pixels);
+  assert.ok(pixels[0] > 175);
+  assert.ok(pixels[4] < 55);
+  assert.equal(pixels[8], 255);
+  assert.equal(pixels[3], 255);
 });

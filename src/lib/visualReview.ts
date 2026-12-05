@@ -1,4 +1,5 @@
-import type { NormalizedBox, TextBlock } from '../types/ocr';
+import { readingOrder } from './readingOrder';
+import type { NormalizedBox, TextBlock, VisualCandidate } from '../types/ocr';
 
 const comparable = (text: string) => text.normalize('NFC').replace(/\s+/gu, ' ').trim();
 
@@ -43,4 +44,30 @@ export function locateVisualIssue(blocks: TextBlock[], quote: string): Normalize
     xmin: Math.max(0, block.xmin - 24), xmax: Math.min(1000, block.xmax + 24),
     ymin: Math.max(0, line.ymin - padY), ymax: Math.min(1000, line.ymax + padY),
   };
+}
+
+export function compareWatermarkReadings(original: TextBlock[], filtered: TextBlock[]): VisualCandidate[] {
+  const unmatched = new Set(original);
+  const candidates: VisualCandidate[] = filtered.map((line) => {
+    let best: TextBlock | undefined;
+    let score = 0;
+    for (const source of unmatched) {
+      const intersection = overlap(line, source);
+      if (intersection <= score) continue;
+      score = intersection;
+      best = source;
+    }
+    if (!best) return { ...line, comparison: { source: 'filtered' } };
+    unmatched.delete(best);
+    if (comparable(line.text) === comparable(best.text)) return { ...line, comparison: { source: 'both' } };
+    return { ...line, comparison: { source: 'filtered', originalText: best.text } };
+  });
+  for (const source of unmatched) candidates.push({ ...source, comparison: { source: 'original' } });
+  return readingOrder(candidates);
+}
+
+export function matchesSavedText(candidate: VisualCandidate, blocks: TextBlock[]) {
+  if (!compareVisualLine(candidate, blocks).same) return false;
+  const alternative = candidate.comparison?.originalText;
+  return !alternative || compareVisualLine({ ...candidate, text: alternative }, blocks).same;
 }

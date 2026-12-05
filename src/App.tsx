@@ -24,7 +24,7 @@ import { matchSavedBook, readProgress, readProgressPages, rememberBook, saveProg
 import { backgroundAvailable, backgroundOcr, pageFromBackground, startBackgroundOcr, type BackgroundStatus } from './lib/backgroundOcr';
 import { SavedBooks } from './components/SavedBooks';
 import { useUndoHistory } from './lib/useUndoHistory';
-import { compareVisualLine, locateVisualIssue } from './lib/visualReview';
+import { compareVisualLine, compareWatermarkReadings, locateVisualIssue, matchesSavedText } from './lib/visualReview';
 import { recognizeVision, type VisionSettings } from './lib/visionOcr';
 import { MAX_OCR_WORKERS, recognizePage } from './lib/localOcr';
 import { formatOcrDiagnostics, type OcrSample } from './lib/ocrDiagnostics';
@@ -44,7 +44,7 @@ import type {
   IllustrationRegion,
   LanguageMode,
   NormalizedBox,
-  OcrSelection,
+  OcrSelection, VisualCandidate,
   PageOcrResult,
   PdfDocumentMeta,
   PrecisionMode,
@@ -764,32 +764,47 @@ export default function App() {
     );
   };
 
-  const readVisualArea = async (pdf: NonNullable<typeof pdfHandleRef.current>['pdfDoc'], pageNumber: number, selection?: OcrSelection) => {
+  const readVisualArea = async (pdf: NonNullable<typeof pdfHandleRef.current>['pdfDoc'], pageNumber: number, selection?: OcrSelection,
+    textOverImage = false): Promise<VisualCandidate[]> => {
     const box = selection?.box;
     const rendered = await renderPdfPageForOcr(pdf, pageNumber, Math.max(box ? 450 : 300, targetDpi),
-      !!box, box, selection?.polygon);
+      !!box && !textOverImage, box, selection?.polygon, textOverImage);
     const height = rendered.heightPt * (box ? (box.ymax - box.ymin) / 1000 : 1);
-    const result = await recognizeVision(rendered.dataUrl, height, resolveFontKey(fontHint), languageMode, !!box, true);
-    return result.blocks.map((block) => ({
+    const read = async (image: string) => (await recognizeVision(image, height, resolveFontKey(fontHint), languageMode, !!box, true)).blocks;
+    let blocks: VisualCandidate[];
+    if (rendered.filteredDataUrl) {
+      let original: TextBlock[] = [];
+      let filtered: TextBlock[] = [];
+      let originalError: unknown;
+      try { original = await read(rendered.dataUrl); } catch (error) { originalError = error; }
+      try { filtered = await read(rendered.filteredDataUrl); } catch (error) {
+        if (!original.length) throw originalError ?? error;
+      }
+      if (!filtered.length && !original.length && originalError) throw originalError;
+      blocks = compareWatermarkReadings(original, filtered);
+    } else {
+      blocks = await read(rendered.dataUrl);
+    }
+    return blocks.map((block) => ({
       ...block, ...(box ? pageCoordinates(block, box) : {}), id: `sugestao-${crypto.randomUUID()}`,
     }));
   };
 
-  const reviewSelectedRegions = async (pageNumber: number, selections: OcrSelection[]) => {
+  const reviewSelectedRegions = async (pageNumber: number, selections: OcrSelection[], textOverImage = false) => {
     const handle = pdfHandleRef.current;
     const target = pages.find((page) => page.pageNumber === pageNumber);
     if (!handle || !target || !visionSettings?.folder || busy) throw new Error('Configure a IA visual e aguarde a fila.');
     setIsReadingRegion(true);
     const failed: { selection: OcrSelection; message: string }[] = [];
-    const proposals: TextBlock[] = [];
+    const proposals: VisualCandidate[] = [];
     let added = 0;
     let duplicates = 0;
     try {
       for (const selection of selections) {
         try {
-          const results = await readVisualArea(handle.pdfDoc, pageNumber, selection);
+          const results = await readVisualArea(handle.pdfDoc, pageNumber, selection, textOverImage);
           if (!results.length) throw new Error('Nenhuma linha legível. Ajuste a área ou digite o trecho.');
-          const lines = results.filter((block) => !compareVisualLine(block, [...target.textBlocks, ...proposals]).same);
+          const lines = results.filter((block) => !matchesSavedText(block, [...target.textBlocks, ...proposals]));
           if (!lines.length) duplicates++;
           else { proposals.push(...lines); added++; }
         } catch (error) {
@@ -1114,21 +1129,24 @@ export default function App() {
     }
   };
 
-  const decideVisualLine = (page: PageOcrResult, candidate: TextBlock, action: 'apply' | 'dismiss') => {
+  const decideVisualLine = (page: PageOcrResult, candidate: VisualCandidate, action: 'apply' | 'apply-original' | 'dismiss') => {
     if (busy || !page.visualReview?.candidates) return;
     rememberPage(page);
-    const added = { ...candidate, id: `revisao-${crypto.randomUUID()}` };
+    const { comparison, ...line } = candidate;
+    const text = action === 'apply-original' ? comparison?.originalText ?? line.text : line.text;
+    const chosen = { ...line, text };
+    const added = { ...chosen, id: `revisao-${crypto.randomUUID()}` };
     setPages((previous) => previous.map((item) => {
       if (item.pageNumber !== page.pageNumber || item.visualReview?.state !== 'ready') return item;
       const visualReview = { ...item.visualReview, candidates: item.visualReview.candidates?.filter(({ id }) => id !== candidate.id) };
       if (action === 'dismiss') return { ...item, visualReview };
-      const { same, match } = compareVisualLine(candidate, item.textBlocks);
+      const { same, match } = compareVisualLine(chosen, item.textBlocks);
       if (same) return { ...item, visualReview };
       const textBlocks = match
         ? item.textBlocks.map((block) => {
           if (block.id !== match.block.id) return block;
-          if (match.lineIndex === undefined) return { ...block, text: candidate.text, formats: formatsAfterEdit(block, candidate.text), lines: undefined };
-          const lines = block.lines?.map((line, index) => index === match.lineIndex ? { ...line, text: candidate.text } : line);
+          if (match.lineIndex === undefined) return { ...block, text: chosen.text, formats: formatsAfterEdit(block, chosen.text), lines: undefined };
+          const lines = block.lines?.map((line, index) => index === match.lineIndex ? { ...line, text: chosen.text } : line);
           const text = lines?.map(({ text }) => text).join(' ') ?? block.text;
           return { ...block, lines, text, formats: formatsAfterEdit(block, text) };
         })
@@ -1943,16 +1961,27 @@ export default function App() {
                   {activePage.visualReview.error && <p role="alert" className="mt-2 break-words text-red-700">{activePage.visualReview.error}</p>}
                   {activePage.visualReview.state === 'ready' && (() => {
                     const suggestions = (activePage.visualReview.candidates ?? [])
-                      .map((candidate) => ({ candidate, ...compareVisualLine(candidate, activePage.textBlocks) })).filter(({ same }) => !same);
+                      .filter((candidate) => !matchesSavedText(candidate, activePage.textBlocks))
+                      .map((candidate) => ({ candidate, ...compareVisualLine(candidate, activePage.textBlocks) }));
                     return suggestions.length ? (
                       <ul className="mt-2 max-h-52 space-y-2 overflow-y-auto">
-                        {suggestions.map(({ candidate, match }) => (
+                        {suggestions.map(({ candidate, match, same }) => (
                           <li key={candidate.id} className="space-y-1 rounded border border-blue-100 bg-white p-2">
-                            <p className="break-words"><b>OCR</b> {match?.text ?? 'Sem linha correspondente'}</p>
-                            <p className="break-words"><b>IA</b> {candidate.text}</p>
+                            <p className="break-words"><b>OCR</b> {match?.text ?? (same ? candidate.text : 'Sem linha correspondente')}</p>
+                            <p className="break-words"><b>
+                              {candidate.comparison?.source === 'both' ? 'IA · as duas leituras coincidem'
+                                : candidate.comparison?.source === 'original' ? 'IA · imagem original'
+                                : candidate.comparison?.source === 'filtered' ? 'IA · fundo atenuado' : 'IA'}
+                            </b> {candidate.text}</p>
+                            {candidate.comparison?.originalText && <p className="break-words">
+                              <b>IA · imagem original</b> {candidate.comparison.originalText}
+                            </p>}
                             <div className="flex flex-wrap gap-2">
                               <button type="button" disabled={busy} onClick={() => decideVisualLine(activePage, candidate, 'apply')}
-                                className="min-h-8 rounded border px-2">{match ? 'Aplicar correção' : 'Inserir linha'}</button>
+                                className="min-h-8 rounded border px-2">{candidate.comparison?.originalText ? 'Usar leitura com fundo atenuado' : match ? 'Aplicar correção' : 'Inserir linha'}</button>
+                              {candidate.comparison?.originalText && <button type="button" disabled={busy}
+                                onClick={() => decideVisualLine(activePage, candidate, 'apply-original')}
+                                className="min-h-8 rounded border px-2">Usar leitura original</button>}
                               <button type="button" disabled={busy} onClick={() => decideVisualLine(activePage, candidate, 'dismiss')}
                                 className="min-h-8 rounded border px-2">Descartar</button>
                             </div>
