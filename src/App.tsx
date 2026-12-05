@@ -1,3 +1,4 @@
+import { needsCropComparison } from './lib/cropQuality';
 import { formatsAfterEdit } from './lib/textFormatting';
 import { askLocalAi } from './lib/localAi';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
@@ -33,7 +34,7 @@ import { addSearchableLayer } from './lib/preservePdf';
 import { shareExport, usesNativeExports } from './lib/saveExport';
 import { buildFaithfulPdf } from './lib/pdfReconstructor';
 import { generateSampleScannedPdf } from './lib/sampleScannedPdf';
-import { insertBlocksInReadingOrder, mergeOcrRegion, pageCoordinates, replaceBlockWithOcr } from './lib/mergeOcrRegion';
+import { applyBlockTextReread, insertBlocksInReadingOrder, mergeOcrRegion, pageCoordinates } from './lib/mergeOcrRegion';
 import { PageInspector, type InspectorView } from './components/PageInspector';
 import { TranslationEditor } from './components/TranslationEditor';
 import { FontCatalogView } from './components/FontCatalogView';
@@ -86,7 +87,8 @@ export default function App() {
   const [languageMode, setLanguageMode] = useState<LanguageMode>('auto');
   const [fontHint, setFontHint] = useState<FontKey | 'auto'>('auto');
   const [globalFontOverride, setGlobalFontOverride] = useState<FontKey | 'auto'>('auto');
-  const [precisionMode, setPrecisionMode] = useState<PrecisionMode>('fast');
+  const [boostContrast, setBoostContrast] = useState(false);
+  const [suppressBackground, setSuppressBackground] = useState(false);
   const [targetDpi, setTargetDpi] = useState<number>(200);
 
   const [pageActions, setPageActions] = useState<number | null>(null);
@@ -432,11 +434,10 @@ export default function App() {
     ): Promise<{ ok: boolean }> => {
       const handle = pdfHandleRef.current;
       if (!handle) return { ok: false };
-      const suppressWatermark = options?.watermark ?? (precisionMode === 'heavy');
-      const useHeavy = options?.heavy ?? (precisionMode !== 'fast' || suppressWatermark);
-      const requestedDpi = useHeavy
-        ? Math.max(precisionMode === 'balanced' && !options?.heavy && !suppressWatermark ? 300 : 360, targetDpi)
-        : targetDpi;
+      const suppressWatermark = options?.watermark ?? suppressBackground;
+      const useHeavy = options?.heavy === true || boostContrast;
+      const requestedDpi = options?.heavy ? Math.max(360, targetDpi) : targetDpi;
+      const precisionMode: PrecisionMode = suppressWatermark ? 'heavy' : useHeavy ? 'balanced' : 'fast';
       const workerIndex = options?.workerIndex ?? 0;
       if (visualOcr && !visionSettings?.folder) {
         setQueueError('Escolha a pasta do modelo visual antes de iniciar a leitura.');
@@ -584,7 +585,7 @@ export default function App() {
         }
       }
     },
-    [cachePreviewBounded, fontHint, languageMode, precisionMode, selectedPageNum, targetDpi, visualOcr, visionSettings?.folder],
+    [cachePreviewBounded, fontHint, languageMode, boostContrast, suppressBackground, selectedPageNum, targetDpi, visualOcr, visionSettings?.folder],
   );
 
   const runPageQueue = useCallback(
@@ -613,10 +614,8 @@ export default function App() {
             throw new Error('Há outro trabalho Android salvo. Consulte Meus livros.');
           } else {
             setNativeTiming(undefined);
-            const enhance = precisionMode !== 'fast';
-            const backgroundDpi = !enhance ? targetDpi : precisionMode === 'balanced' ? Math.max(300, targetDpi) : Math.max(360, targetDpi);
             await startBackgroundOcr(documentId, sourceFileRef.current, pageNumbers, languageMode,
-              resolveFontKey(fontHint), backgroundDpi, enhance);
+              resolveFontKey(fontHint), targetDpi, boostContrast, suppressBackground);
           }
         } catch (error) {
           setIsRunning(false);
@@ -648,7 +647,7 @@ export default function App() {
         }
       }
     },
-    [docMeta, documentId, isReadingRegion, isRunning, pages, processSinglePage, precisionMode, languageMode, fontHint, targetDpi, nativeJob, ocrWorkers, visualOcr, visionSettings?.folder],
+    [docMeta, documentId, isReadingRegion, isRunning, pages, processSinglePage, boostContrast, suppressBackground, languageMode, fontHint, targetDpi, nativeJob, ocrWorkers, visualOcr, visionSettings?.folder],
   );
 
   const handleStartOcr = useCallback(async () => {
@@ -772,7 +771,7 @@ export default function App() {
     );
   };
 
-  const readVisualArea = async (pdf: NonNullable<typeof pdfHandleRef.current>['pdfDoc'], pageNumber: number, selection?: OcrSelection,
+  const readVisualArea = useCallback(async (pdf: NonNullable<typeof pdfHandleRef.current>['pdfDoc'], pageNumber: number, selection?: OcrSelection,
     textOverImage = false): Promise<VisualCandidate[]> => {
     const box = selection?.box;
     const rendered = await renderPdfPageForOcr(pdf, pageNumber, Math.max(box ? 450 : 300, targetDpi),
@@ -797,7 +796,7 @@ export default function App() {
     return blocks.map((block) => ({
       ...block, ...(box ? pageCoordinates(block, box) : {}), id: `sugestao-${crypto.randomUUID()}`,
     }));
-  };
+  }, [fontHint, languageMode, targetDpi]);
 
   const reviewSelectedRegions = async (pageNumber: number, selections: OcrSelection[], textOverImage = false) => {
     const handle = pdfHandleRef.current;
@@ -845,6 +844,7 @@ export default function App() {
         const recovered: { box: NormalizedBox; blocks: TextBlock[]; id: string }[] = [];
         const failed: { selection: OcrSelection; message: string }[] = [];
         let duplicates = 0;
+        const suggestions: VisualCandidate[] = [];
         let textBlocks = targetPage.textBlocks;
         for (const selection of selections) {
           const { box, polygon } = selection;
@@ -867,9 +867,29 @@ export default function App() {
             };
 
             let blocks = await runCrop(removeWatermark);
-            // Auto-fallback to watermark suppression when standard crop finds no text
-            if (!blocks.length && !removeWatermark && !visualOcr) {
-              blocks = await runCrop(true);
+            if (!removeWatermark && !visualOcr && (!blocks.length || needsCropComparison(blocks))) {
+              const original = blocks;
+              const filtered = await runCrop(true);
+              if (!original.length && !needsCropComparison(filtered)) {
+                blocks = filtered;
+              } else {
+                const linesInPage = (entries: TextBlock[]) => entries.flatMap((entry) =>
+                  (entry.lines?.length ? entry.lines : [entry]).map((line) => ({
+                    ...entry, ...line, ...pageCoordinates(line, box), lines: undefined,
+                    id: `recorte-${crypto.randomUUID()}`,
+                  })));
+                const candidates = compareWatermarkReadings(linesInPage(original), linesInPage(filtered));
+                const previousCount = suggestions.length;
+                for (const candidate of candidates) {
+                  if (candidate.comparison && !matchesSavedText(candidate, [...textBlocks, ...suggestions])) {
+                    suggestions.push({ ...candidate, comparison: { ...candidate.comparison, engine: 'tesseract' } });
+                  }
+                }
+                if (candidates.length) {
+                  if (suggestions.length === previousCount) duplicates++;
+                  continue;
+                }
+              }
             }
             if (!blocks.length) throw new Error('Nenhum texto encontrado. Tente "Ler s/ marca d\'água" ou digite o trecho.');
             const id = `recorte-${crypto.randomUUID()}`;
@@ -884,17 +904,23 @@ export default function App() {
             failed.push({ selection, message: error instanceof Error ? error.message : 'Falha ao ler o trecho.' });
           }
         }
-        if (pdfHandleRef.current === handle && recovered.length) {
+        if (pdfHandleRef.current === handle && (recovered.length || suggestions.length)) {
           rememberPage(targetPage);
           setPages((previous) => previous.map((page) => page.pageNumber === pageNumber ? {
             ...page,
             textBlocks: recovered.reduce((blocks, entry) => mergeOcrRegion(blocks, entry.blocks, entry.box, entry.id), page.textBlocks),
-            status: 'done', errorMessage: undefined,
-            detectedLanguage: visualOcr ? 'Modelo visual' : languageMode === 'auto' ? 'Português + inglês' : languageMode,
-            ocrEngine: visualOcr ? 'vision' : page.ocrEngine,
+            ...(recovered.length ? {
+              status: 'done' as const, errorMessage: undefined,
+              detectedLanguage: visualOcr ? 'Modelo visual' : languageMode === 'auto' ? 'Português + inglês' : languageMode,
+              ocrEngine: visualOcr ? 'vision' as const : page.ocrEngine,
+            } : {}),
+            ...(suggestions.length ? { visualReview: {
+              ...page.visualReview, state: 'ready' as const, error: undefined,
+              candidates: [...(page.visualReview?.candidates ?? []), ...suggestions],
+            } } : {}),
           } : page));
         }
-        return { added: recovered.length, duplicates, failed };
+        return { added: recovered.length, duplicates, failed, suggested: suggestions.length };
       } finally {
         setIsReadingRegion(false);
       }
@@ -946,23 +972,30 @@ export default function App() {
         if (!blocks.length) {
           throw new Error('Nenhum texto legível encontrado neste bloco. Tente remover marca d\'água ou ajustar a caixa.');
         }
-        if (pdfHandleRef.current !== handle) return;
-        rememberPage(targetPage);
-        setPages((prev) => prev.map((p) => {
-          if (p.pageNumber !== pageNumber) return p;
-          return {
-            ...p,
-            status: 'done',
-            errorMessage: undefined,
-            textBlocks: replaceBlockWithOcr(p.textBlocks, blockId, blocks, paddedBox, `bloco-${crypto.randomUUID()}`),
-          };
-        }));
+        if (pdfHandleRef.current !== handle) throw new Error('O documento aberto mudou durante a releitura.');
+        return {
+          base: block,
+          text: blocks.map((entry) => entry.lines?.length
+            ? entry.lines.map((line) => line.text.trim()).filter(Boolean).join(' ')
+            : entry.text.trim()).filter(Boolean).join('\n\n'),
+        };
       } finally {
         setIsReadingRegion(false);
       }
     },
-    [fontHint, languageMode, pages, rememberPage, targetDpi, visionSettings?.folder],
+    [fontHint, languageMode, pages, targetDpi, visionSettings?.folder],
   );
+
+  const applyBlockReread = (pageNumber: number, base: TextBlock, text: string) => {
+    const page = pages.find((entry) => entry.pageNumber === pageNumber);
+    if (!page?.textBlocks.includes(base)) return false;
+    rememberPage(page);
+    setPages((previous) => previous.map((entry) => entry.pageNumber === pageNumber ? {
+      ...entry,
+      textBlocks: applyBlockTextReread(entry.textBlocks, base, text),
+    } : entry));
+    return true;
+  };
 
   const handleReviewSinglePageWithAi = useCallback(
     async (pageNumber: number, removeWatermark = false) => {
@@ -997,7 +1030,7 @@ export default function App() {
         setReviewingVisual(false);
       }
     },
-    [pages, rememberPage, visionSettings?.folder],
+    [pages, readVisualArea, rememberPage, visionSettings?.folder],
   );
 
   const markImagePage = (pageNumber: number) => {
@@ -1667,25 +1700,20 @@ export default function App() {
 
               {/* Motor / Velocidade, Resolução & Paralelismo */}
               <div className="space-y-2.5">
-                <label className="block space-y-1">
-                  <span className="text-xs font-medium text-slate-700">Modo do Motor OCR</span>
-                  <select
-                    value={precisionMode}
-                    onChange={(e) => setPrecisionMode(e.target.value as PrecisionMode)}
-                    className="w-full h-9 px-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900"
-                  >
-                    <option value="fast">Padrão</option>
-                    <option value="balanced">Contraste reforçado (300+ DPI)</option>
-                    <option value="maximum">Alta resolução (360+ DPI)</option>
-                    <option value="heavy">Anti-marca d&rsquo;água (360+ DPI)</option>
-                  </select>
+                <label className="flex items-center gap-2 text-xs text-slate-700">
+                  <input type="checkbox" checked={boostContrast} disabled={busy} onChange={(event) => setBoostContrast(event.target.checked)} />
+                  Reforçar contraste
                 </label>
-
+                <label className="flex items-center gap-2 text-xs text-slate-700">
+                  <input type="checkbox" checked={suppressBackground} disabled={busy} onChange={(event) => setSuppressBackground(event.target.checked)} />
+                  Atenuar marca d&rsquo;água
+                </label>
                 <div className="grid grid-cols-2 gap-2.5">
                   <label className="block space-y-1">
                     <span className="text-xs font-medium text-slate-700">Resolução</span>
                     <select
                       value={targetDpi}
+                      disabled={busy}
                       onChange={(e) => setTargetDpi(Number(e.target.value))}
                       className="w-full h-9 px-2 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 font-mono tabular-nums"
                     >
@@ -1693,6 +1721,7 @@ export default function App() {
                       <option value={200}>200 DPI</option>
                       <option value={250}>250 DPI</option>
                       <option value={300}>300 DPI</option>
+                      <option value={360}>360 DPI</option>
                       <option value={450}>450 DPI</option>
                       <option value={600}>600 DPI</option>
                     </select>
@@ -2088,7 +2117,7 @@ export default function App() {
                 />
               ) : (
                 <>
-                {isDesktop && activePage.visualReview && <details
+                {activePage.visualReview && <details
                   className="shrink-0 border-b border-blue-200 bg-blue-50 px-3 py-2 text-xs">
                   <summary className="cursor-pointer font-semibold text-blue-900">
                     Revisão visual · {activePage.visualReview.state === 'ready' ? 'Conferir sugestões'
@@ -2106,12 +2135,13 @@ export default function App() {
                           <li key={candidate.id} className="space-y-1 rounded border border-blue-100 bg-white p-2">
                             <p className="break-words"><b>OCR</b> {match?.text ?? (same ? candidate.text : 'Sem linha correspondente')}</p>
                             <p className="break-words"><b>
-                              {candidate.comparison?.source === 'both' ? 'IA · as duas leituras coincidem'
-                                : candidate.comparison?.source === 'original' ? 'IA · imagem original'
-                                : candidate.comparison?.source === 'filtered' ? 'IA · fundo atenuado' : 'IA'}
+                              {candidate.comparison?.engine === 'tesseract' ? 'Tesseract' : 'IA'}
+                              {candidate.comparison?.source === 'both' ? ' · as duas leituras coincidem'
+                                : candidate.comparison?.source === 'original' ? ' · imagem original'
+                                : candidate.comparison?.source === 'filtered' ? ' · fundo atenuado' : ''}
                             </b> {candidate.text}</p>
                             {candidate.comparison?.originalText && <p className="break-words">
-                              <b>IA · imagem original</b> {candidate.comparison.originalText}
+                              <b>{candidate.comparison.engine === 'tesseract' ? 'Tesseract' : 'IA'} · imagem original</b> {candidate.comparison.originalText}
                             </p>}
                             <div className="flex flex-wrap gap-2">
                               <button type="button" disabled={busy} onClick={() => decideVisualLine(activePage, candidate, 'apply')}
@@ -2156,6 +2186,7 @@ export default function App() {
                   onReadVisualRegions={isDesktop && visionSettings?.folder ? reviewSelectedRegions : undefined}
                   onReviewPageWithAi={isDesktop && visionSettings?.folder ? handleReviewSinglePageWithAi : undefined}
                   onReprocessBlock={handleReprocessBlock}
+                  onApplyBlockReread={applyBlockReread}
                   aiAvailable={isDesktop && !!visionSettings?.folder}
                   onAddIllustration={handleAddIllustration}
                   onDeleteIllustration={handleDeleteIllustration}

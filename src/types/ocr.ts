@@ -61,7 +61,7 @@ export interface OcrSelection {
 }
 
 export type VisualCandidate = TextBlock & {
-  comparison?: { source: 'both' | 'original' | 'filtered'; originalText?: string };
+  comparison?: { source: 'both' | 'original' | 'filtered'; originalText?: string; engine?: 'tesseract' };
 };
 
 export type VisualReview = { state: 'marked' | 'ready' | 'error'; candidates?: VisualCandidate[]; error?: string; reason?: string };

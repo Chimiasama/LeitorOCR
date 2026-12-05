@@ -1,4 +1,5 @@
 import type { NormalizedBox, TextBlock } from '../types/ocr';
+import { formatsAfterEdit } from './textFormatting';
 import { readingOrder } from './readingOrder';
 
 export function pageCoordinates(box: NormalizedBox, region: NormalizedBox): NormalizedBox {
@@ -59,24 +60,8 @@ export function insertBlocksInReadingOrder<T extends NormalizedBox>(existing: T[
   return result;
 }
 
-export function replaceBlockWithOcr(
-  existing: TextBlock[],
-  targetBlockId: string,
-  recognized: TextBlock[],
-  region: NormalizedBox,
-  idPrefix: string,
-): TextBlock[] {
-  const mapped: TextBlock[] = recognized.map((block, index) => {
-    const lines = block.lines?.map((line) => ({ ...line, ...pageCoordinates(line, region) }));
-    const coords = pageCoordinates(block, region);
-    return {
-      ...block,
-      id: index === 0 ? targetBlockId : `${idPrefix}-${index}`,
-      ...coords,
-      lines,
-    };
-  });
-  if (!mapped.length) return existing;
-  const remaining = existing.filter((b) => b.id !== targetBlockId);
-  return insertBlocksInReadingOrder(remaining, mapped);
+export function applyBlockTextReread(existing: TextBlock[], base: TextBlock, text: string): TextBlock[] {
+  return existing.map((block) => block === base ? {
+    ...block, text, formats: formatsAfterEdit(block, text), lines: undefined,
+  } : block);
 }

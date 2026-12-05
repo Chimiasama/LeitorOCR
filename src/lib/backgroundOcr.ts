@@ -11,6 +11,7 @@ interface Job {
   font: FontKey;
   dpi: number;
   enhance: boolean;
+  suppressWatermark?: boolean;
   pixelLimit: number;
   copyMs: number;
 }
@@ -50,7 +51,7 @@ export const backgroundOcr = registerPlugin<{
 
 export async function startBackgroundOcr(
   documentId: string, file: File, pages: number[], language: LanguageMode, font: FontKey,
-  dpi: number, enhance: boolean,
+  dpi: number, enhance: boolean, suppressWatermark: boolean,
 ) {
   const started = performance.now();
   const chunkSize = 256 * 1024;
@@ -64,8 +65,8 @@ export async function startBackgroundOcr(
     await backgroundOcr.append({ data, first: offset === 0 });
   }
   await backgroundOcr.start({ job: {
-    documentId, pages, font, dpi, enhance, runId: crypto.randomUUID(),
-    pixelLimit: ocrPixelLimit(dpi, enhance), copyMs: Math.round(performance.now() - started),
+    documentId, pages, font, dpi, enhance, suppressWatermark, runId: crypto.randomUUID(),
+    pixelLimit: ocrPixelLimit(dpi), copyMs: Math.round(performance.now() - started),
     language: language === 'pt-BR' ? 'por' : language === 'en' ? 'eng' : 'por+eng',
   } });
 }

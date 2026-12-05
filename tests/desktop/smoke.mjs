@@ -320,6 +320,24 @@ try {
   await expect(mirror.locator('span').first()).toHaveCSS('font-style', 'italic');
   await expect(mirror.locator('span').last()).toHaveCSS('font-style', 'normal');
 
+  await app.evaluate(({ ipcMain }, text) => {
+    ipcMain.removeHandler('vision:recognize');
+    ipcMain.handle('vision:recognize', () => JSON.stringify([{ bbox_2d: [100, 40, 900, 180], text }]));
+  }, `${initialText} corrigido`);
+  await page.getByRole('button', { name: 'Ler este bloco c/ IA', exact: true }).click();
+  const reread = page.getByRole('region', { name: 'Sugestão da releitura do bloco' });
+  await expect(reread).toContainText(`${initialText} corrigido`);
+  await expect(field).toHaveValue(initialText);
+  await reread.getByRole('button', { name: 'Aplicar ao bloco', exact: true }).click();
+  await expect(field).toHaveValue(`${initialText} corrigido`);
+  await expect(mirror.locator('span').first()).toHaveCSS('font-style', 'italic');
+  await undo.click();
+  await expect(field).toHaveValue(initialText);
+  await app.evaluate(({ ipcMain }) => {
+    ipcMain.removeHandler('vision:recognize');
+    ipcMain.handle('vision:recognize', () => JSON.stringify([{ bbox_2d: [100, 40, 900, 180], text: 'Linha encontrada pela leitura visual.' }]));
+  });
+
   const selectionScan = page.getByRole('img', { name: 'Página digitalizada 2', exact: true });
   await page.getByRole('button', { name: 'Recuperar trecho', exact: true }).click();
   await selectionScan.scrollIntoViewIfNeeded();

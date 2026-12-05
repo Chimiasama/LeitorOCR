@@ -40,6 +40,13 @@ import type { FontKey, IllustrationRegion, NormalizedBox, OcrSelection, PageOcrR
 
 export type InspectorView = 'split' | 'word-doc' | 'text-blocks';
 
+interface CropReadResult {
+  added: number;
+  duplicates: number;
+  suggested?: number;
+  failed: { selection: OcrSelection; message: string }[];
+}
+
 interface PageInspectorProps {
   headerAction?: React.ReactNode;
   translation?: {
@@ -69,19 +76,12 @@ interface PageInspectorProps {
   onAddIllustration?: (pageNumber: number, ill: IllustrationRegion) => void;
   onDeleteIllustration?: (pageNumber: number, illId: string) => void;
   onToggleReview?: () => void;
-  onReadVisualRegions?: (pageNumber: number, selections: OcrSelection[], textOverImage?: boolean) => Promise<{
-    added: number;
-    duplicates: number;
-    failed: { selection: OcrSelection; message: string }[];
-  }>;
+  onReadVisualRegions?: (pageNumber: number, selections: OcrSelection[], textOverImage?: boolean) => Promise<CropReadResult>;
   onReviewPageWithAi?: (pageNumber: number, removeWatermark?: boolean) => Promise<void>;
-  onReprocessBlock?: (pageNumber: number, blockId: string, options: { engine: 'tesseract' | 'vision'; removeWatermark?: boolean }) => Promise<void>;
+  onReprocessBlock?: (pageNumber: number, blockId: string, options: { engine: 'tesseract' | 'vision'; removeWatermark?: boolean }) => Promise<{ base: TextBlock; text: string }>;
+  onApplyBlockReread?: (pageNumber: number, block: TextBlock, text: string) => boolean;
   aiAvailable?: boolean;
-  onOcrCropRegions?: (pageNumber: number, selections: OcrSelection[], removeWatermark?: boolean) => Promise<{
-    added: number;
-    duplicates: number;
-    failed: { selection: OcrSelection; message: string }[];
-  }>;
+  onOcrCropRegions?: (pageNumber: number, selections: OcrSelection[], removeWatermark?: boolean) => Promise<CropReadResult>;
   onReprocessPage?: (pageNumber: number) => void;
   onHeavyReprocessPage?: (pageNumber: number) => void;
 }
@@ -158,6 +158,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   onReadVisualRegions,
   onReviewPageWithAi,
   onReprocessBlock,
+  onApplyBlockReread,
   aiAvailable = false,
   onToggleReview,
   onReprocessPage,
@@ -225,6 +226,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   };
 
   const [isReadingCrop, setIsReadingCrop] = useState(false);
+  const [blockReread, setBlockReread] = useState<{ base: TextBlock; text: string }>();
   const [isReprocessingBlock, setIsReprocessingBlock] = useState(false);
 
   const normalizedBlocks = page.textBlocks;
@@ -399,10 +401,11 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
     setCropNotice(null);
     setIsReadingCrop(true);
     try {
-      const { added, duplicates, failed } = await read(page.pageNumber, selections, removeWatermarkOrTextOverImage);
+      const { added, duplicates, failed, suggested } = await read(page.pageNumber, selections, removeWatermarkOrTextOverImage);
       setSelections(failed.map(({ selection }) => selection));
       if (!failed.length) setPointerTool('inspect');
       const messages = [
+        suggested ? 'Leitura incerta. Abra Conferir sugestões para comparar os resultados.' : '',
         withAi && added ? 'Abra Conferir sugestões para revisar as linhas encontradas.' : added === 1 ? 'Trecho adicionado ao texto da página.' : added > 1 ? `${added} trechos adicionados ao texto da página.` : '',
         duplicates ? (duplicates === 1 ? 'Um trecho já estava no texto.' : `${duplicates} trechos já estavam no texto.`) : '',
         failed.length === 1 ? failed[0].message : failed.length > 1 ? `${failed.length} trechos ficaram marcados para tentar novamente.` : '',
@@ -420,15 +423,13 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
     setCropNotice(null);
     setIsReprocessingBlock(true);
     try {
-      await onReprocessBlock(page.pageNumber, blockId, { engine, removeWatermark });
-      setCropNotice({
-        message: engine === 'vision'
-          ? 'Bloco atualizado pela IA visual. Use Ctrl+Z para desfazer se precisar.'
-          : removeWatermark
-            ? 'Bloco relido pelo Tesseract sem marca d\'água.'
-            : 'Bloco relido pelo Tesseract.',
-        error: false,
-      });
+      const proposal = await onReprocessBlock(page.pageNumber, blockId, { engine, removeWatermark });
+      if (!proposal.text || proposal.text === proposal.base.text) {
+        setBlockReread(undefined);
+        setCropNotice({ message: 'A releitura não encontrou mudança no texto.', error: false });
+      } else {
+        setBlockReread(proposal);
+      }
     } catch (error) {
       setCropNotice({ message: error instanceof Error ? error.message : 'Falha ao reler o bloco.', error: true });
     } finally {
@@ -698,7 +699,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                 <RefreshCw className="h-3.5 w-3.5" />
               </button>
               <button type="button" disabled={queueBusy} onClick={() => onHeavyReprocessPage?.(page.pageNumber)}
-                aria-label="Leitura detalhada" title="Leitura detalhada"
+                aria-label="Leitura detalhada" title="Leitura detalhada (contraste reforçado e mínimo de 360 DPI)"
                 className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-blue-700 px-3 text-xs font-medium text-white disabled:opacity-50">
                 <Zap className="h-3.5 w-3.5" />
               </button>
@@ -1601,6 +1602,24 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                         </>
                       )}
                     </div>
+                  )}
+
+                  {blockReread?.base.id === selectedBlock.id && onApplyBlockReread && (
+                    <section aria-label="Sugestão da releitura do bloco" className="space-y-2 rounded border border-blue-200 bg-blue-50 p-2 text-xs">
+                      <p className="font-semibold">Sugestão da releitura</p>
+                      <p className="whitespace-pre-wrap break-words"><b>Atual</b> {selectedBlock.text}</p>
+                      <p className="whitespace-pre-wrap break-words"><b>Sugestão</b> {blockReread.text}</p>
+                      <div className="flex flex-wrap gap-2">
+                        <button type="button" disabled={queueBusy || selectedBlock !== blockReread.base}
+                          className="min-h-9 rounded border bg-white px-2 disabled:opacity-50"
+                          onClick={() => {
+                            if (onApplyBlockReread(page.pageNumber, blockReread.base, blockReread.text)) setBlockReread(undefined);
+                          }}>Aplicar ao bloco</button>
+                        <button type="button" className="min-h-9 rounded border bg-white px-2"
+                          onClick={() => setBlockReread(undefined)}>Descartar sugestão</button>
+                      </div>
+                      {selectedBlock !== blockReread.base && <p>O bloco mudou. Faça uma nova releitura para aplicar.</p>}
+                    </section>
                   )}
 
                   {/* Position & Column Width Nudge Row */}

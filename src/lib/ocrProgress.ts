@@ -173,6 +173,7 @@ export async function restoreBookBackup(file: File) {
             page.visualReview.candidates.some((block) => !block || typeof block.id !== 'string' || typeof block.text !== 'string' ||
               (block.comparison !== undefined && (!block.comparison ||
                 !['both', 'original', 'filtered'].includes(block.comparison.source) ||
+                (block.comparison.engine !== undefined && block.comparison.engine !== 'tesseract') ||
                 (block.comparison.originalText !== undefined && typeof block.comparison.originalText !== 'string'))) ||
               ![block.xmin, block.xmax, block.ymin, block.ymax].every(Number.isFinite)))))) ||
         page.textBlocks.some((block) => !block || typeof block.id !== 'string' || typeof block.text !== 'string' ||

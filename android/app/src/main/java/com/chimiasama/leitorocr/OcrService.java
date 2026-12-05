@@ -104,9 +104,11 @@ public class OcrService extends Service {
             JSONObject job = read(new File(directory, "job.json"));
             JSONArray pages = job.getJSONArray("pages");
             int dpi = job.optInt("dpi", 200);
-            boolean enhance = job.optBoolean("enhance");
+            boolean legacy = !job.has("suppressWatermark");
+            boolean suppressWatermark = job.optBoolean("suppressWatermark", job.optBoolean("enhance"));
+            boolean enhance = !legacy && job.optBoolean("enhance");
             // Jobs saved by previous APKs have no explicit pixel limit.
-            int pixelLimit = job.optInt("pixelLimit", enhance ? 3800 : dpi <= 220 ? 1850 : 2300);
+            int pixelLimit = job.optInt("pixelLimit", (enhance || suppressWatermark) ? 3800 : dpi <= 220 ? 1850 : 2300);
             File models = new File(getFilesDir(), "ocr-models-v1");
             String language = job.getString("language");
             for (String model : language.split("\\+")) {
@@ -133,7 +135,7 @@ public class OcrService extends Service {
                     long started = SystemClock.elapsedRealtime();
                     wake.acquire(180_000L);
                     try (PdfRenderer.Page page = pdf.openPage(number - 1)) {
-                        output = recognize(page, tess, number, dpi, pixelLimit, enhance);
+                        output = recognize(page, tess, number, dpi, pixelLimit, enhance, suppressWatermark);
                     } catch (Exception error) {
                         output = new JSONObject().put("pageNumber", number)
                             .put("error", error.getMessage() == null ? "Falha na leitura da página." : error.getMessage());
@@ -190,7 +192,7 @@ public class OcrService extends Service {
         return true;
     }
 
-    private JSONObject recognize(PdfRenderer.Page page, TessBaseAPI tess, int number, int dpi, int pixelLimit, boolean enhance) throws Exception {
+    private JSONObject recognize(PdfRenderer.Page page, TessBaseAPI tess, int number, int dpi, int pixelLimit, boolean enhance, boolean suppressWatermark) throws Exception {
         int longest = Math.max(page.getWidth(), page.getHeight());
         float scale = Math.min(dpi / 72f, (float) pixelLimit / longest);
         int width = Math.max(1, Math.round(page.getWidth() * scale));
@@ -209,13 +211,27 @@ public class OcrService extends Service {
             boolean blank = dark < 7;
             JSONObject result = new JSONObject().put("pageNumber", number).put("widthPt", page.getWidth())
                 .put("heightPt", page.getHeight()).put("width", width).put("height", height).put("blank", blank);
-            if (!enhance && dark == 0 && isWhitePage(bitmap)) return result;
-            if (enhance) {
+            if (dark == 0 && isWhitePage(bitmap)) return result;
+            if (suppressWatermark) {
                 byte[] gray = buildWatermarkCleanedGray(bitmap, width, height);
+                if (enhance) {
+                    for (int i = 0; i < gray.length; i++) gray[i] = (byte) stretch(gray[i] & 0xFF);
+                }
                 bitmap.recycle();
                 bitmap = null;
                 tess.setImage(gray, width, height, 1, width);
             } else {
+                if (enhance) {
+                    int[] row = new int[width];
+                    for (int y = 0; y < height; y++) {
+                        bitmap.getPixels(row, 0, width, 0, y, width, 1);
+                        for (int x = 0; x < width; x++) {
+                            int pixel = row[x];
+                            row[x] = Color.rgb(stretch(Color.red(pixel)), stretch(Color.green(pixel)), stretch(Color.blue(pixel)));
+                        }
+                        bitmap.setPixels(row, 0, width, 0, y, width, 1);
+                    }
+                }
                 tess.setImage(bitmap);
             }
             tess.setVariable("user_defined_dpi", Integer.toString(Math.max(70, Math.round(scale * 72))));
@@ -225,6 +241,10 @@ public class OcrService extends Service {
             tess.clear();
             if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
         }
+    }
+
+    private int stretch(int level) {
+        return Math.max(0, Math.min(255, Math.round((level - 40) * 255f / 185f)));
     }
 
     private byte[] buildWatermarkCleanedGray(Bitmap bitmap, int width, int height) {

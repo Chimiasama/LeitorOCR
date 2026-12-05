@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { needsCropComparison } from '../src/lib/cropQuality';
 import { attenuateWatermark } from '../src/lib/watermark';
 import { compareWatermarkReadings } from '../src/lib/visualReview';
 import { parseVisionOutput } from '../src/lib/visionOcr';
@@ -102,4 +103,12 @@ test('watermark comparison pairs slightly shifted lines without duplicating sugg
   const candidates = compareWatermarkReadings(original, filtered);
   assert.equal(candidates.length, 1);
   assert.deepEqual(candidates[0].comparison, { source: 'filtered', originalText: 'A sombra cai' });
+});
+
+test('crop quality triggers a comparison for corrupted or low-confidence nonempty OCR', () => {
+  const [block] = parse('[{"bbox_2d":[100,50,450,95],"text":"Garou e Fúria"}]').blocks;
+  assert.equal(needsCropComparison([{ ...block, confidence: 92 }]), false);
+  assert.equal(needsCropComparison([{ ...block, confidence: 62 }]), true);
+  assert.equal(needsCropComparison([{ ...block, confidence: 92, text: 'C jdh T Yu' }]), true);
+  assert.equal(needsCropComparison([{ ...block, confidence: 92, text: 'r#ns na floresta' }]), true);
 });

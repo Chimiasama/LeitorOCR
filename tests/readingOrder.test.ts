@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readingOrder } from '../src/lib/readingOrder';
-import { insertBlocksInReadingOrder, replaceBlockWithOcr } from '../src/lib/mergeOcrRegion';
+import { insertBlocksInReadingOrder, applyBlockTextReread } from '../src/lib/mergeOcrRegion';
 
 const block = (id: string, xmin: number, xmax: number, ymin: number, ymax: number) =>
   ({ id, xmin, xmax, ymin, ymax });
@@ -52,25 +52,21 @@ test('orders three independent columns beneath a full-width heading', () => {
   ]);
 });
 
-test('replaces only the targeted block with mapped OCR results in reading order', () => {
+test('applies a block reread without changing adjacent blocks, layout or formatting', () => {
   const base = {
-    role: 'body' as const, fontKey: 'eb-garamond' as const, fontWeight: 'normal' as const,
+    role: 'body' as const, fontKey: 'eb-garamond' as const, fontWeight: 'bold' as const,
     fontStyle: 'normal' as const, alignment: 'left' as const, fontSizePt: 11,
     colorHex: '#1A1817', confidence: 90,
   };
-  const b1 = { ...base, id: 'b1', xmin: 60, xmax: 460, ymin: 80, ymax: 200, text: 'Primeiro bloco' };
-  const b2 = { ...base, id: 'b2', xmin: 60, xmax: 460, ymin: 240, ymax: 380, text: 't\nhe' };
-  const b3 = { ...base, id: 'b3', xmin: 540, xmax: 940, ymin: 80, ymax: 380, text: 'Coluna direita' };
-  const updated = replaceBlockWithOcr(
-    [b1, b2, b3],
-    'b2',
-    [{ ...base, id: 'ocr-0', xmin: 0, xmax: 1000, ymin: 0, ymax: 1000, text: 'the' }],
-    { xmin: 52, xmax: 468, ymin: 234, ymax: 386 },
-    'retry',
-  );
-  assert.deepEqual(updated.map((b) => [b.id, b.text]), [
-    ['b1', 'Primeiro bloco'],
-    ['b2', 'the'],
-    ['b3', 'Coluna direita'],
-  ]);
+  const left = { ...base, id: 'left', xmin: 60, xmax: 460, ymin: 240, ymax: 380, text: 'Fúria garra',
+    formats: [{ start: 0, end: 5, effects: { italic: true } }] };
+  const right = { ...base, id: 'right', xmin: 540, xmax: 940, ymin: 80, ymax: 380, text: 'Coluna direita' };
+  const [updated, untouched] = applyBlockTextReread([left, right], left, 'Fúria voltou.');
+  assert.equal(untouched, right);
+  assert.equal(updated.xmin, left.xmin);
+  assert.equal(updated.ymax, left.ymax);
+  assert.equal(updated.fontWeight, 'bold');
+  assert.deepEqual(updated.formats, left.formats);
+  assert.equal(updated.text, 'Fúria voltou.');
+  assert.equal(applyBlockTextReread([left], { ...left }, 'stale')[0], left);
 });

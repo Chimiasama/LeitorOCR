@@ -82,10 +82,10 @@ export async function openLargePdfStream(file: File): Promise<StreamedPdfHandle>
   }
 }
 
-export function ocrPixelLimit(dpi: number, enhanced: boolean): number {
+export function ocrPixelLimit(dpi: number): number {
   if (dpi >= 600) return 6000;
   if (dpi >= 450) return 5300;
-  if (enhanced || dpi >= 300) return 3800;
+  if (dpi >= 300) return 3800;
   return dpi <= 220 ? 1850 : 2300;
 }
 
@@ -138,9 +138,8 @@ export async function renderPdfPageForOcr(
   const widthPt = baseViewport.width;
   const heightPt = baseViewport.height;
 
-  const effectiveDpi = heavyEnhance ? Math.max(targetDpi, 360) : targetDpi;
-  const desiredScale = effectiveDpi / 72;
-  const capPx = ocrPixelLimit(effectiveDpi, heavyEnhance);
+  const desiredScale = targetDpi / 72;
+  const capPx = ocrPixelLimit(targetDpi);
   const maxDimension = Math.max(widthPt, heightPt) * desiredScale;
   const clampedScale = maxDimension > capPx ? capPx / Math.max(widthPt, heightPt) : desiredScale;
 
@@ -188,7 +187,8 @@ export async function renderPdfPageForOcr(
       const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
       attenuateWatermark(pixels.data, canvas.width, canvas.height);
       ctx.putImageData(pixels, 0, 0);
-    } else if (heavyEnhance) {
+    }
+    if (heavyEnhance) {
       // In heavy recovery mode, apply local contrast stretch so faint/aged ink becomes crisp for stubborn pages
       const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
       const d = imgData.data;
