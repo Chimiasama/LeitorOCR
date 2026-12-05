@@ -1,0 +1,60 @@
+name: Instalador Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  installer:
+    name: Gerar e testar instalador x64
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - run: npm.cmd run lint
+      - run: npm.cmd test
+      - run: npm.cmd run desktop:win
+      - name: Testar instalação silenciosa
+        shell: pwsh
+        run: |
+          $installer = (Resolve-Path 'installers/LeitorOCR-Setup-x64.exe').Path
+          $destination = Join-Path $env:RUNNER_TEMP 'LeitorOCR-install-test'
+          # NSIS requires an unquoted /D argument at the end of the command line.
+          $process = Start-Process -FilePath $installer -ArgumentList "/S /D=$destination" -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+            throw "O instalador retornou o código $($process.ExitCode)."
+          }
+          $expectedFiles = @(
+            'app/LeitorOCR.exe',
+            'app/resources/app.asar',
+            'app/resources/vision-engine/llama-cli.exe',
+            'app/resources/vision-engine/llama-mtmd-cli.exe',
+            'app/resources/vision-engine/ggml-vulkan.dll',
+            'Desinstalar LeitorOCR.exe'
+          )
+          foreach ($file in $expectedFiles) {
+            if (-not (Test-Path -LiteralPath (Join-Path $destination $file) -PathType Leaf)) {
+              throw "Arquivo ausente após a instalação: $file"
+            }
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LeitorOCR-Windows-x64
+          path: installers/LeitorOCR-Setup-x64.exe
+          if-no-files-found: error
+          retention-days: 30
