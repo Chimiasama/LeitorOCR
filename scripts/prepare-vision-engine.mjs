@@ -46,7 +46,7 @@ try {
   await rm(destination, { recursive: true, force: true });
   await cp(staging, destination, {
     recursive: true,
-    filter: (file) => file === staging || /(?:\/|\\)(?:llama-mtmd-cli\.exe|(?:ggml[^/\\]*|llama|llama-common|mtmd|libomp)\.dll|LICENSE[^/\\]*|NOTICE[^/\\]*)$/iu.test(file),
+    filter: (file) => file === staging || /(?:\/|\\)(?:llama-(?:mtmd-)?cli\.exe|(?:ggml[^/\\]*|llama|llama-(?:cli|server)-impl|llama-common|mtmd|libomp)\.dll|LICENSE[^/\\]*|NOTICE[^/\\]*)$/iu.test(file),
   });
   await copyFile('desktop/llama-cpp-license.txt', join(destination, 'LICENSE-llama.cpp.txt'));
 } finally {

@@ -1,3 +1,5 @@
+import { styledText } from './textFormatting';
+import type { TextEffects } from '../types/ocr';
 import { drawSearchablePage } from './preservePdf';
 import { PDFDocument, rgb, type PDFFont } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
@@ -65,6 +67,47 @@ function measureWidthSafe(font: PDFFont, text: string, fontSize: number): number
   } catch {
     return text.length * fontSize * 0.52;
   }
+}
+
+type PdfTextRun = { text: string; useFont: PDFFont; underline: boolean; strikethrough: boolean };
+type PdfTextToken = { runs: PdfTextRun[]; kind: 'word' | 'space' | 'newline' };
+
+function wrapFormattedLines(tokens: PdfTextToken[], fontSize: number, maxWidth: number) {
+  const lines: PdfTextRun[][] = [[]];
+  let spaces: PdfTextRun[] = [];
+  let width = 0;
+  const nextLine = () => { lines.push([]); spaces = []; width = 0; };
+  const measure = (runs: PdfTextRun[]) => runs.reduce((total, run) => total + measureWidthSafe(run.useFont, run.text, fontSize), 0);
+  for (const { runs, kind } of tokens) {
+    if (kind === 'newline') { nextLine(); continue; }
+    if (kind === 'space') { if (width) spaces = runs; continue; }
+    const wordWidth = measure(runs);
+    if (width && width + measure(spaces) + wordWidth > maxWidth) nextLine();
+    lines[lines.length - 1].push(...spaces);
+    width += measure(spaces);
+    spaces = [];
+    if (wordWidth <= maxWidth) {
+      lines[lines.length - 1].push(...runs);
+      width += wordWidth;
+      continue;
+    }
+    for (const run of runs) {
+      let chunk = '';
+      for (const character of run.text) {
+        if (width + measureWidthSafe(run.useFont, chunk + character, fontSize) > maxWidth && (width || chunk)) {
+          if (chunk) lines[lines.length - 1].push({ ...run, text: chunk });
+          nextLine();
+          chunk = '';
+        }
+        chunk += character;
+      }
+      if (chunk) {
+        lines[lines.length - 1].push({ ...run, text: chunk });
+        width += measureWidthSafe(run.useFont, chunk, fontSize);
+      }
+    }
+  }
+  return lines;
 }
 
 function wrapTextLines(text: string, font: PDFFont, fontSize: number, maxWidth: number): string[] {
@@ -405,7 +448,29 @@ export async function buildFaithfulPdf({
       const boxH = Math.max(8, ((block.ymax - block.ymin) / 1000) * heightPt);
 
       let fontSize = Math.max(5.5, Math.min(64, block.fontSizePt || 11));
-      let lines = wrapTextLines(safeText, useFont, fontSize, boxW);
+      let formattedTokens: PdfTextToken[] | undefined;
+      if (block.formats?.length) {
+        const tokens = [...block.text.matchAll(/\r?\n|[^\S\r\n]+|[^\s]+|\r/gu)];
+        const parts = styledText(block, tokens.flatMap((token) => [token.index, token.index + token[0].length]));
+        const fontFor = (effects: TextEffects) => getEmbeddedFont(targetFontKey, effects.bold ? 'bold' : 'normal', effects.italic ? 'italic' : 'normal');
+        let partIndex = 0;
+        formattedTokens = [];
+        for (const token of tokens) {
+          const kind = /[\r\n]/u.test(token[0]) ? 'newline' : /^\s/u.test(token[0]) ? 'space' : 'word';
+          const runs: PdfTextRun[] = [];
+          for (; partIndex < parts.length && parts[partIndex].start < token.index + token[0].length; partIndex++) {
+            if (kind === 'newline') continue;
+            const part = parts[partIndex];
+            const safe = makeSafeTextForFont(part.text, await fontFor(part.effects), fallbackFont);
+            runs.push({ ...safe, underline: part.effects.underline, strikethrough: part.effects.strikethrough });
+          }
+          formattedTokens.push({ kind, runs });
+        }
+      }
+      const wrap = () => formattedTokens ? wrapFormattedLines(formattedTokens, fontSize, boxW)
+        : wrapTextLines(safeText, useFont, fontSize, boxW).map((text): PdfTextRun[] => text
+          ? [{ text, useFont, underline: !!block.underline, strikethrough: !!block.strikethrough }] : []);
+      let lines = wrap();
       let lineHeight = fontSize * 1.18;
 
       // Fit both vertically inside boxH and horizontally inside boxW
@@ -413,7 +478,7 @@ export async function buildFaithfulPdf({
       while (lines.length * lineHeight > boxH * 1.02 && fontSize > 5.5 && guard < 14) {
         fontSize *= 0.88;
         lineHeight = fontSize * 1.16;
-        lines = wrapTextLines(safeText, useFont, fontSize, boxW);
+        lines = wrap();
         guard++;
       }
 
@@ -422,16 +487,17 @@ export async function buildFaithfulPdf({
 
       for (let li = 0; li < lines.length; li++) {
         const line = lines[li];
-        if (!line) continue;
+        if (!line.length) continue;
         const yPos = boxTopY - fontSize * 0.92 - li * lineHeight;
         if (yPos < 4 || yPos < boxTopY - boxH - 2) break;
 
-        let lineWidth = measureWidthSafe(useFont, line, fontSize);
+        const lineWidthAt = (size: number) => line.reduce((width, run) => width + measureWidthSafe(run.useFont, run.text, size), 0);
+        let lineWidth = lineWidthAt(fontSize);
         let drawSize = fontSize;
         // Shrink single overflowing line slightly if needed so it never leaves right edge
         if (lineWidth > boxW && lineWidth > 0) {
           drawSize = Math.max(5.0, fontSize * (boxW / lineWidth) * 0.98);
-          lineWidth = measureWidthSafe(useFont, line, drawSize);
+          lineWidth = lineWidthAt(drawSize);
         }
 
         let drawX = boxX;
@@ -441,23 +507,18 @@ export async function buildFaithfulPdf({
           drawX = boxX + Math.max(0, boxW - lineWidth);
         }
 
-        pdfPage.drawText(line, {
-          x: drawX,
-          y: yPos,
-          size: drawSize,
-          font: useFont,
-          color: textColor,
-          opacity,
-        });
-        for (const offset of [block.underline ? -0.12 : null, block.strikethrough ? 0.3 : null]) {
-          if (offset === null) continue;
-          const y = yPos + offset * drawSize;
-          pdfPage.drawLine({
-            start: { x: drawX, y },
-            end: { x: drawX + lineWidth, y },
-            thickness: Math.max(0.4, drawSize / 18),
-            color: textColor,
-          });
+        for (const run of line) {
+          const width = measureWidthSafe(run.useFont, run.text, drawSize);
+          pdfPage.drawText(run.text, { x: drawX, y: yPos, size: drawSize, font: run.useFont, color: textColor, opacity });
+          for (const offset of [run.underline ? -0.12 : null, run.strikethrough ? 0.3 : null]) {
+            if (offset === null) continue;
+            const y = yPos + offset * drawSize;
+            pdfPage.drawLine({
+              start: { x: drawX, y }, end: { x: drawX + width, y },
+              thickness: Math.max(0.4, drawSize / 18), color: textColor,
+            });
+          }
+          drawX += width;
         }
       }
     }

@@ -1,7 +1,7 @@
 import type { NormalizedBox, TextBlock } from '../types/ocr';
 import { readingOrder } from './readingOrder';
 
-function pageCoordinates(box: NormalizedBox, region: NormalizedBox): NormalizedBox {
+export function pageCoordinates(box: NormalizedBox, region: NormalizedBox): NormalizedBox {
   const width = (region.xmax - region.xmin) / 1000;
   const height = (region.ymax - region.ymin) / 1000;
   return {

@@ -27,9 +27,14 @@ export interface IllustrationRegion {
   xmax: number;
 }
 
+export type TextEffect = 'bold' | 'italic' | 'underline' | 'strikethrough';
+export type TextEffects = Record<TextEffect, boolean>;
+export interface TextFormatRange { start: number; end: number; effects: Partial<TextEffects> }
+
 export interface TextBlock {
   id: string;
   text: string;
+  formats?: TextFormatRange[];
   lines?: Array<{ text: string; xmin: number; xmax: number; ymin: number; ymax: number }>;
   role: 'title' | 'heading' | 'body' | 'caption' | 'footnote' | 'header' | 'quote' | 'dropcap' | string;
   fontKey: FontKey;
@@ -55,7 +60,7 @@ export interface OcrSelection {
   polygon?: ReadonlyArray<{ x: number; y: number }>;
 }
 
-export type VisualReview = { state: 'marked' | 'ready' | 'error'; candidates?: TextBlock[]; error?: string };
+export type VisualReview = { state: 'marked' | 'ready' | 'error'; candidates?: TextBlock[]; error?: string; reason?: string };
 
 export interface PageOcrResult {
   pageNumber: number;
@@ -73,6 +78,7 @@ export interface PageOcrResult {
   ocrEngine?: 'vision' | 'classic';
   imageTextLayer?: boolean;
   visualReview?: VisualReview;
+  aiTriageHash?: string;
 }
 
 export interface PdfDocumentMeta {

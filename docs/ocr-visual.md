@@ -13,3 +13,7 @@ Por padrão, o Estúdio OCR usa o Tesseract. No Estúdio, abra **Configurar IA v
 5. Se o motor apresentar erro ao usar a placa de vídeo, teste **Usar apenas o processador**. Uma mensagem de DLL ausente pode indicar que falta o [Microsoft Visual C++ Redistributable x64](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist).
 
 A leitura visual também responde à leitura detalhada e ao OCR de áreas marcadas. Quando a transcrição tem poucos caracteres, o modelo faz uma segunda conferência para distinguir escrita de objetos da ilustração. Páginas identificadas como ilustrações mantêm a imagem, e um número de página reconhecido pode entrar na camada de texto invisível. Para manter a aparência do scan, escolha **PDF pesquisável**. Revise a ordem, os nomes e as caixas propostas antes da exportação. A opção **Tesseract** fica disponível para comparar resultados na mesma edição de desktop.
+
+**Buscar e revisar problemas com IA** procura sinais de extração incorreta e volta à imagem automaticamente. Se a citação suspeita corresponder a um único bloco, o app relê a região com margem e maior resolução. Quando a posição é ambígua, a releitura abrange a página. Use **Só revisão por IA** para localizar as sugestões na lista.
+
+Para recuperar um parágrafo ausente, abra **Recuperar trecho**, desenhe a seleção e clique em **Ler seleção com IA**. Confira as linhas sugeridas antes de inseri-las. **Revisão IA**, na barra da página, permite marcar páginas manualmente para a releitura em lote.

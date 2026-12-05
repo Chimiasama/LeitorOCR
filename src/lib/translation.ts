@@ -3,9 +3,12 @@ import type { TextBlock } from '../types/ocr';
 export interface TranslationPage {
   blocks: TextBlock[];
   sources: Record<string, string>;
+  deleted?: string[];
+  reviews?: Record<string, { original: string; previousText: string; text: string; reason: string }>;
 }
 
 export function translationBlocks(original: TextBlock[], edition?: TranslationPage): TextBlock[] {
+  original = original.filter(({ id }) => !edition?.deleted?.includes(id));
   const source = new Map(original.map((block) => [block.id, block]));
   const retained = (edition?.blocks ?? []).filter((block) => source.has(block.id));
   const known = new Set(retained.map(({ id }) => id));
@@ -14,7 +17,7 @@ export function translationBlocks(original: TextBlock[], edition?: TranslationPa
   for (let i = original.length - 1; i >= 0; i--) {
     const block = original[i];
     if (!known.has(block.id)) {
-      const translated = { ...block, text: '', lines: undefined };
+      const translated = { ...block, text: '', formats: undefined, lines: undefined };
       blocks.splice(successor ? blocks.indexOf(successor) : blocks.length, 0, translated);
       successor = translated;
     } else {

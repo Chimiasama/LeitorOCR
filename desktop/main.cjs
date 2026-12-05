@@ -111,6 +111,7 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle('vision:set-cpu', trusted((_event, cpu) => vision.configure({ cpu: cpu === true })));
     ipcMain.handle('vision:recognize', trusted((_event, image, segment, language, review) => vision.recognize(image, segment === true, language, false, review === true)));
     ipcMain.handle('vision:verify-text', trusted((_event, image) => vision.recognize(image, false, 'auto', true)));
+    ipcMain.handle('vision:analyze', trusted((_event, task, source, translation) => vision.analyze(task, source, translation)));
     ipcMain.handle('vision:stop', trusted(() => vision.stop()));
     app.on('before-quit', () => vision.stop());
 

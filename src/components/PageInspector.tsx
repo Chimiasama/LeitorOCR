@@ -24,6 +24,7 @@ import {
   RefreshCw,
   ScanText,
   Square,
+  Sparkles,
   Strikethrough,
   Underline,
   Undo2,
@@ -33,8 +34,9 @@ import {
   Zap,
 } from 'lucide-react';
 import { FONT_CATALOG, FONT_MAP, resolveFontKey } from '../lib/fontCatalog';
+import { blockEffects, formatSelection, selectionHasEffect, styledText } from '../lib/textFormatting';
 import { CroppedIllustration } from './CroppedIllustration';
-import type { FontKey, IllustrationRegion, NormalizedBox, OcrSelection, PageOcrResult, TextBlock } from '../types/ocr';
+import type { FontKey, IllustrationRegion, NormalizedBox, OcrSelection, PageOcrResult, TextBlock, TextEffect } from '../types/ocr';
 
 export type InspectorView = 'split' | 'word-doc' | 'text-blocks';
 
@@ -66,6 +68,8 @@ interface PageInspectorProps {
   onMarkImagePage?: (pageNumber: number) => void;
   onAddIllustration?: (pageNumber: number, ill: IllustrationRegion) => void;
   onDeleteIllustration?: (pageNumber: number, illId: string) => void;
+  onToggleReview?: () => void;
+  onReadVisualRegions?: PageInspectorProps['onOcrCropRegions'];
   onOcrCropRegions?: (pageNumber: number, selections: OcrSelection[]) => Promise<{
     added: number;
     duplicates: number;
@@ -112,6 +116,14 @@ function dragBox(box: NormalizedBox, handle: BoxHandle, dx: number, dy: number):
   };
 }
 
+function renderStyledText(block: TextBlock) {
+  return styledText(block).map(({ start, text, effects }) => <span key={start} style={{
+    fontWeight: effects.bold ? 'bold' : 'normal',
+    fontStyle: effects.italic ? 'italic' : 'normal',
+    textDecoration: [effects.underline && 'underline', effects.strikethrough && 'line-through'].filter(Boolean).join(' '),
+  }}>{text}</span>);
+}
+
 export const PageInspector: React.FC<PageInspectorProps> = ({
   page,
   headerAction,
@@ -136,6 +148,8 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   onAddIllustration,
   onDeleteIllustration,
   onOcrCropRegions,
+  onReadVisualRegions,
+  onToggleReview,
   onReprocessPage,
   onHeavyReprocessPage,
 }) => {
@@ -175,6 +189,31 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   const [selections, setSelections] = useState<OcrSelection[]>([]);
   const [drawnBox, setDrawnBox] = useState<NormalizedBox | null>(null);
   const [cropNotice, setCropNotice] = useState<{ message: string; error: boolean } | null>(null);
+  const [textSelection, setTextSelection] = useState<{ id: string; start: number; end: number }>();
+  const selectionFor = (block: TextBlock) => textSelection?.id === block.id && textSelection.end > textSelection.start &&
+    textSelection.end <= block.text.length ? textSelection : undefined;
+  const rememberSelection = (id: string, field: HTMLTextAreaElement) => {
+    setTextSelection({ id, start: field.selectionStart, end: field.selectionEnd });
+  };
+  const toggleEffect = (block: TextBlock, effect: TextEffect) => {
+    const field = document.getElementById(`ocr-editor-${block.id}`);
+    if (field instanceof HTMLTextAreaElement && field.selectionEnd > field.selectionStart) {
+      const { selectionStart, selectionEnd } = field;
+      rememberSelection(block.id, field);
+      onUpdateTextBlock(page.pageNumber, block.id, { formats: formatSelection(block, selectionStart, selectionEnd, effect) });
+      return;
+    }
+    const enabled = !blockEffects(block)[effect];
+    const patch: Partial<TextBlock> = effect === 'bold' ? { fontWeight: enabled ? 'bold' : 'normal' }
+      : effect === 'italic' ? { fontStyle: enabled ? 'italic' : 'normal' } : { [effect]: enabled };
+    const formats = block.formats?.flatMap((range) => {
+      const effects = { ...range.effects };
+      delete effects[effect];
+      return Object.keys(effects).length ? [{ ...range, effects }] : [];
+    });
+    onUpdateTextBlock(page.pageNumber, block.id, { ...patch, formats });
+  };
+
   const [isReadingCrop, setIsReadingCrop] = useState(false);
 
   const normalizedBlocks = page.textBlocks;
@@ -343,16 +382,17 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
     setCropNotice(null);
   };
 
-  const handleRunCropOcr = async () => {
-    if (!selections.length || queueBusy || isReadingCrop || !onOcrCropRegions) return;
+  const handleRunCropOcr = async (withAi = false) => {
+    const read = withAi ? onReadVisualRegions : onOcrCropRegions;
+    if (!selections.length || queueBusy || isReadingCrop || !read) return;
     setCropNotice(null);
     setIsReadingCrop(true);
     try {
-      const { added, duplicates, failed } = await onOcrCropRegions(page.pageNumber, selections);
+      const { added, duplicates, failed } = await read(page.pageNumber, selections);
       setSelections(failed.map(({ selection }) => selection));
       if (!failed.length) setPointerTool('inspect');
       const messages = [
-        added === 1 ? 'Trecho adicionado ao texto da página.' : added > 1 ? `${added} trechos adicionados ao texto da página.` : '',
+        withAi && added ? 'Abra Conferir sugestões para revisar as linhas encontradas.' : added === 1 ? 'Trecho adicionado ao texto da página.' : added > 1 ? `${added} trechos adicionados ao texto da página.` : '',
         duplicates ? (duplicates === 1 ? 'Um trecho já estava no texto.' : `${duplicates} trechos já estavam no texto.`) : '',
         failed.length === 1 ? failed[0].message : failed.length > 1 ? `${failed.length} trechos ficaram marcados para tentar novamente.` : '',
       ];
@@ -404,6 +444,15 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
     const mergedBox: TextBlock = {
       ...selectedBlock,
       text: mergedText,
+      lines: undefined,
+      formats: [...styledText(selectedBlock).flatMap(({ start, end, effects }) => {
+        const trimmedEnd = Math.min(end, selectedBlock.text.trimEnd().length);
+        return start < trimmedEnd ? [{ start, end: trimmedEnd, effects }] : [];
+      }), ...styledText(nextBlock).flatMap(({ start, end, effects }) => {
+        const trimmedStart = nextBlock.text.length - nextBlock.text.trimStart().length;
+        const shift = selectedBlock.text.trimEnd().length + 1 - trimmedStart;
+        return end > trimmedStart ? [{ start: Math.max(start, trimmedStart) + shift, end: end + shift, effects }] : [];
+      })],
       xmin: Math.min(selectedBlock.xmin, nextBlock.xmin),
       xmax: Math.max(selectedBlock.xmax, nextBlock.xmax),
       ymin: Math.min(selectedBlock.ymin, nextBlock.ymin),
@@ -536,18 +585,18 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
       }
     }}>
       <div className="sticky top-0 z-20 shrink-0 border-b border-slate-200 bg-white px-3 py-1.5 shadow-sm">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          <nav aria-label="Navegação da revisão" className="grid w-full grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 lg:flex lg:w-auto">
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1.5">
+          <nav aria-label="Navegação da revisão" className="flex items-center gap-1">
             <button type="button" onClick={() => navigate(previousPage)}
               disabled={previousPage === undefined || isDrawing || isReadingCrop}
-              aria-label={errorsOnly ? 'Página anterior com erro' : 'Página anterior'}
+              title="Voltar" aria-label={errorsOnly ? 'Página anterior com erro' : 'Página anterior'}
               className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-slate-200 px-2 text-xs font-medium disabled:opacity-40">
-              <ArrowLeft className="h-4 w-4" /> Voltar
+              <ArrowLeft className="h-4 w-4" />
             </button>
             <div className="min-w-0 text-center lg:px-2" aria-live="polite">
               <p className="text-sm font-semibold text-slate-900">Página {page.pageNumber}</p>
               {errorsOnly && <p className="text-xs text-blue-700">Só erros</p>}
-              <p className="text-xs text-slate-600">
+              <p className="max-w-32 truncate text-[10px] leading-tight text-slate-600">
                 {page.status === 'done' ? `${page.textBlocks.length} blocos${translation || page.ocrEngine === 'vision' || avgConfidence === null ? '' : ` · ${avgConfidence}% de confiança`}`
                   : page.status === 'processing' ? 'Reconhecendo texto…'
                   : page.status === 'error' ? 'Falha na leitura' : page.status === 'image' ? 'Página com imagem' : 'Aguardando OCR'}
@@ -555,12 +604,18 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
             </div>
             <button type="button" onClick={() => navigate(nextPage)}
               disabled={nextPage === undefined || isDrawing || isReadingCrop}
-              aria-label={errorsOnly ? 'Próxima página com erro' : 'Próxima página'}
+              title="Avançar" aria-label={errorsOnly ? 'Próxima página com erro' : 'Próxima página'}
               className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-slate-200 px-2 text-xs font-medium disabled:opacity-40">
-              Avançar <ArrowRight className="h-4 w-4" />
+              <ArrowRight className="h-4 w-4" />
             </button>
           </nav>
-          {!translation && <div className="flex flex-wrap items-center gap-1.5">
+          {headerAction}
+          {selectedBlockId && onDeleteTextBlock && <button type="button" disabled={queueBusy} aria-label="Excluir caixa selecionada" title="Excluir caixa selecionada"
+            onClick={() => { onDeleteTextBlock(page.pageNumber, selectedBlockId); setSelectedBlockId(null); }}
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-red-200 px-3 text-xs text-red-700 disabled:opacity-50">
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>}
+          {!translation && <>
               <button type="button" disabled={queueBusy || !page.previewImageUrl}
                 onClick={() => { setViewMode('split'); setPointerTool(pointerTool === 'inspect' || viewMode !== 'split' ? 'rect' : 'inspect'); }}
                 className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium disabled:opacity-50">
@@ -573,21 +628,29 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                   else onMarkImagePage(page.pageNumber);
                 }}
                 className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium disabled:opacity-50">
-                <ImageIcon className="h-3.5 w-3.5" /> {selections.length ? 'Marcar desenho' : 'Página como imagem'}
+                <ImageIcon className="h-3.5 w-3.5" /> {selections.length ? 'Marcar desenho' : 'Imagem'}
+              </button>}
+              {onToggleReview && <button type="button" disabled={queueBusy} onClick={onToggleReview}
+                aria-pressed={!!page.visualReview}
+                title={page.visualReview ? 'Remover marca de revisão visual' : 'Marcar para revisão visual'}
+                className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-slate-200 px-2 text-xs font-medium aria-pressed:bg-blue-100 disabled:opacity-50">
+                <Sparkles className="h-3.5 w-3.5" /> Revisão IA
               </button>}
               <button type="button" disabled={queueBusy} onClick={() => onReprocessPage?.(page.pageNumber)}
+                aria-label={page.status === 'pending' ? 'Ler página' : 'Reprocessar'} title={page.status === 'pending' ? 'Ler página' : 'Reprocessar'}
                 className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-3 text-xs font-medium disabled:opacity-50">
-                <RefreshCw className="h-3.5 w-3.5" /> {page.status === 'pending' ? 'Ler página' : 'Reprocessar'}
+                <RefreshCw className="h-3.5 w-3.5" />
               </button>
               <button type="button" disabled={queueBusy} onClick={() => onHeavyReprocessPage?.(page.pageNumber)}
+                aria-label="Leitura detalhada" title="Leitura detalhada"
                 className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-blue-700 px-3 text-xs font-medium text-white disabled:opacity-50">
-                <Zap className="h-3.5 w-3.5" /> Leitura detalhada
+                <Zap className="h-3.5 w-3.5" />
               </button>
-          </div>}
+          </>}
           {onUndo && <button type="button" onClick={undo} disabled={!undoCount || shortcutsBlocked}
             aria-label="Desfazer edição" aria-keyshortcuts="Control+Z" title="Desfazer edição (Ctrl+Z)"
             className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-slate-200 px-2 text-xs font-medium disabled:opacity-40">
-            <Undo2 className="h-3.5 w-3.5" /> Desfazer
+            <Undo2 className="h-3.5 w-3.5" />
           </button>}
           <details className="relative text-xs">
             <summary className="cursor-pointer rounded-lg border border-slate-200 px-2 py-2.5 font-medium">Atalhos</summary>
@@ -601,7 +664,6 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
               <p><kbd>Alt+Page Up/Down</kbd> · Trocar de página</p>
             </div>
           </details>
-          {headerAction && <div className="lg:ml-auto">{headerAction}</div>}
         </div>
         {translation?.toolbar}
       </div>
@@ -742,6 +804,11 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
               >
                 {isReadingCrop ? <Loader2 className="w-4 h-4 animate-spin" /> : <ScanText className="w-4 h-4" />}
                 {selections.length === 1 ? 'Ler só este trecho' : `Ler ${selections.length} trechos marcados`}
+              </button>}
+              {onReadVisualRegions && <button type="button" disabled={queueBusy || isReadingCrop || isDrawing}
+                onClick={() => void handleRunCropOcr(true)}
+                className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-blue-300 bg-white px-3 text-xs font-medium text-blue-800 disabled:opacity-50">
+                <Sparkles className="size-4" /> Ler seleção com IA
               </button>}
               {selections.length === 1 && onAddTextBlock && <>
               <button
@@ -957,6 +1024,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                           </select>
                           <button
                             type="button"
+                            disabled={queueBusy || !onDeleteTextBlock}
                             onClick={() => onDeleteTextBlock?.(page.pageNumber, block.id)}
                             className="h-10 px-2.5 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100 inline-flex items-center gap-1"
                             aria-label="Excluir bloco"
@@ -1053,9 +1121,9 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                           fontStyle: block.fontStyle,
                           textAlign: block.alignment,
                           color: block.colorHex,
-                          textDecoration: [block.underline && 'underline', block.strikethrough && 'line-through'].filter(Boolean).join(' '),
+                          textDecoration: block.formats?.length ? undefined : [block.underline && 'underline', block.strikethrough && 'line-through'].filter(Boolean).join(' '),
                         }}>
-                        {block.text}
+                        {block.formats?.length ? renderStyledText(block) : block.text}
                       </div>
                     ))}
                   </div>
@@ -1257,17 +1325,19 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                                 className="h-9 w-16 rounded border border-slate-200 bg-white px-2" /> pt
                             </label>
                             {([
-                              ['Negrito', Bold, block.fontWeight === 'bold', { fontWeight: block.fontWeight === 'bold' ? 'normal' : 'bold' }],
-                              ['Itálico', Italic, block.fontStyle === 'italic', { fontStyle: block.fontStyle === 'italic' ? 'normal' : 'italic' }],
-                              ['Tachado', Strikethrough, !!block.strikethrough, { strikethrough: !block.strikethrough }],
-                              ['Sublinhado', Underline, !!block.underline, { underline: !block.underline }],
-                            ] as const).map(([label, Icon, active, patch]) => (
-                              <button key={label} type="button" aria-label={label} aria-pressed={active} title={label}
-                                onClick={() => onUpdateTextBlock(page.pageNumber, block.id, patch)}
+                              ['Negrito', Bold, 'bold'], ['Itálico', Italic, 'italic'],
+                              ['Tachado', Strikethrough, 'strikethrough'], ['Sublinhado', Underline, 'underline'],
+                            ] as const).map(([label, Icon, effect]) => {
+                              const selection = selectionFor(block);
+                              const active = selection ? selectionHasEffect(block, selection.start, selection.end, effect) : blockEffects(block)[effect];
+                              return <button key={label} type="button" aria-label={label} aria-pressed={active}
+                                title={selection ? `${label} na seleção` : `${label} no bloco`}
+                                disabled={queueBusy}
+                                onClick={() => toggleEffect(block, effect)}
                                 className="inline-flex h-9 w-9 items-center justify-center rounded border border-slate-200 bg-white aria-pressed:border-blue-700 aria-pressed:bg-blue-700 aria-pressed:text-white">
                                 <Icon className="h-4 w-4" />
-                              </button>
-                            ))}
+                              </button>;
+                            })}
                           </div>
                         )}
                         <div className={`relative min-w-0 rounded border ${selectedBlockId === block.id
@@ -1277,22 +1347,26 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                             fontSize: `clamp(1rem, ${Math.max(1, (block.fontSizePt || 11) / 12)}rem, 2rem)`,
                             fontWeight: block.fontWeight,
                             fontStyle: block.fontStyle,
-                            textDecoration: [block.underline && 'underline', block.strikethrough && 'line-through'].filter(Boolean).join(' '),
+                            textDecoration: block.formats?.length ? undefined : [block.underline && 'underline', block.strikethrough && 'line-through'].filter(Boolean).join(' '),
                             textAlign: block.alignment,
                             color: block.colorHex || '#1A1817',
                           }}>
-                          {/* The mirror reserves space for wrapped lines and a trailing newline. */}
-                          <div aria-hidden="true" className={`invisible ${fieldLayout}`}>
-                            {block.text}{' '}
+                          <div aria-hidden="true" className={`pointer-events-none ${block.formats?.length ? '' : 'invisible'} ${fieldLayout}`}>
+                            {block.formats?.length ? renderStyledText(block) : block.text}{' '}
                           </div>
                           <textarea id={`ocr-editor-${block.id}`} aria-label={`Editar bloco ${index + 1}`}
                             value={block.text}
                             rows={1}
-                            style={{ textDecoration: [block.underline && 'underline', block.strikethrough && 'line-through'].filter(Boolean).join(' ') }}
+                            style={block.formats?.length ? { color: 'transparent', caretColor: block.colorHex || '#1A1817' } :
+                              { textDecoration: [block.underline && 'underline', block.strikethrough && 'line-through'].filter(Boolean).join(' ') }}
                             placeholder="Digite ou cole texto"
-                            onFocus={() => setSelectedBlockId(block.id)}
+                            onFocus={(event) => { setSelectedBlockId(block.id); rememberSelection(block.id, event.currentTarget); }}
+                            onSelect={(event) => rememberSelection(block.id, event.currentTarget)}
                             onBlur={onEndTextEdit}
-                            onChange={(event) => onUpdateTextBlock(page.pageNumber, block.id, { text: event.target.value }, true)}
+                            onChange={(event) => {
+                              rememberSelection(block.id, event.currentTarget);
+                              onUpdateTextBlock(page.pageNumber, block.id, { text: event.target.value }, true);
+                            }}
                             className={`absolute inset-0 block h-full resize-none rounded bg-transparent ${fieldLayout}`}
                           />
                         </div>
@@ -1342,8 +1416,8 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                         </button>
                       )}
 
-                      {!translation && <button
-                        type="button"
+                      {onDeleteTextBlock && <button
+                        type="button" disabled={queueBusy}
                         onClick={() => {
                           onDeleteTextBlock?.(page.pageNumber, selectedBlock.id);
                           setSelectedBlockId(null);

@@ -10,6 +10,7 @@ declare global {
       setCpu(cpu: boolean): Promise<VisionSettings>;
       recognize(image: string, segment: boolean, language: LanguageMode, review?: boolean): Promise<string>;
       verifyText(image: string): Promise<string>;
+      analyze(task: 'triage' | 'translate' | 'review', source: string, translation: string): Promise<string>;
       stop(): Promise<void>;
     };
   }

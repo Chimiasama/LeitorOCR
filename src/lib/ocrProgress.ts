@@ -164,8 +164,10 @@ export async function restoreBookBackup(file: File) {
         page.pageNumber > book.totalPages || !['done', 'image', 'error', 'pending'].includes(page.status) ||
         !Number.isFinite(page.widthPt) || !Number.isFinite(page.heightPt) ||
         !Array.isArray(page.textBlocks) || !Array.isArray(page.illustrations) ||
+        (page.aiTriageHash !== undefined && !/^[0-9a-f]{64}$/u.test(page.aiTriageHash)) ||
         (page.visualReview !== undefined && (!page.visualReview ||
           !['marked', 'ready', 'error'].includes(page.visualReview.state) ||
+          (page.visualReview.reason !== undefined && typeof page.visualReview.reason !== 'string') ||
           (page.visualReview.error !== undefined && typeof page.visualReview.error !== 'string') ||
           (page.visualReview.candidates !== undefined && (!Array.isArray(page.visualReview.candidates) ||
             page.visualReview.candidates.some((block) => !block || typeof block.id !== 'string' || typeof block.text !== 'string' ||

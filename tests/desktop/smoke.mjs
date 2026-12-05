@@ -159,16 +159,27 @@ try {
   const portuguese = 'Abra a porta e role os dados.';
   await field.fill(english);
   const editionButton = page.getByRole('button', { name: 'Edição em português', exact: true });
+  await page.setViewportSize({ width: 1200, height: 900 });
+  const navigation = await page.getByRole('navigation', { name: 'Navegação da revisão' }).boundingBox();
+  const translationAction = await editionButton.boundingBox();
+  assert.ok(Math.abs(navigation.y - translationAction.y) < 12, 'O botão de tradução deve ficar junto à navegação.');
+  await page.setViewportSize({ width: 1440, height: 960 });
   await editionButton.click();
   await expect(field).toHaveValue('');
   await page.getByRole('button', { name: 'Traduzir página', exact: true }).click();
   await Promise.race([
     expect(field).toHaveValue(/porta/i, { timeout: 90_000 }),
-    page.getByText(/^A tradução parou\./).waitFor({ timeout: 0 }).then(async () => {
-      throw new Error(await page.getByText(/^A tradução parou\./).textContent());
+    page.getByText(/^O processamento parou\./).waitFor({ timeout: 0 }).then(async () => {
+      throw new Error(await page.getByText(/^O processamento parou\./).textContent());
     }),
   ]);
   await field.fill(portuguese);
+  const baseFontStyle = await field.evaluate((element) => getComputedStyle(element).fontStyle);
+  await field.evaluate((element) => element.setSelectionRange(0, 4));
+  await page.getByRole('button', { name: 'Itálico', exact: true }).click();
+  const translatedSpans = field.locator('xpath=preceding-sibling::div').locator('span');
+  await expect(translatedSpans.first()).toHaveCSS('font-style', baseFontStyle === 'italic' ? 'normal' : 'italic');
+  await expect(translatedSpans.last()).toHaveCSS('font-style', baseFontStyle);
   await app.evaluate(({ dialog }, filename) => { dialog.showSaveDialogSync = () => filename; }, path.join(temp, 'traducao.txt'));
   await page.getByRole('button', { name: 'Exportar TXT em português' }).click();
   await expect.poll(async () => readFile(path.join(temp, 'traducao.txt'), 'utf8').catch(() => '')).toContain(portuguese);
@@ -196,7 +207,7 @@ try {
   await expect(field).toHaveValue(portuguese);
   await expect(page.getByText('O inglês mudou após a tradução.')).toBeVisible();
   await page.getByRole('button', { name: 'Voltar ao OCR original' }).click();
-  await page.getByRole('button', { name: 'Página como imagem', exact: true }).click();
+  await page.getByRole('button', { name: 'Imagem', exact: true }).click();
   await expect(page.getByText('Página marcada como imagem.')).toBeVisible();
   await page.getByText('Configurações de leitura', { exact: true }).click();
   await page.locator('select').filter({ has: page.locator('option[value="600"]') }).selectOption('600');
@@ -258,6 +269,84 @@ try {
   await field.press('Control+z');
   await expect(field).not.toHaveValue(/x$/);
   await expect(undo).toBeEnabled();
+  const original = await field.inputValue();
+  const fields = page.getByRole('textbox', { name: /^Editar bloco \d+$/ });
+  const blockCount = await fields.count();
+  await field.focus();
+  await page.getByRole('button', { name: 'Excluir caixa selecionada', exact: true }).click();
+  await expect(fields).toHaveCount(blockCount - 1);
+  await undo.click();
+  await expect(field).toHaveValue(original);
+
+  await app.evaluate(({ ipcMain }) => {
+    ipcMain.removeHandler('vision:settings');
+    ipcMain.handle('vision:settings', () => ({ folder: 'modelo-local-testado', cpu: true }));
+    globalThis.visualCalls = [];
+    ipcMain.removeHandler('vision:recognize');
+    ipcMain.handle('vision:recognize', (_event, _image, crop, _language, review) => {
+      globalThis.visualCalls.push({ crop, review });
+      return JSON.stringify([{ bbox_2d: [100, 40, 900, 180], text: 'Linha encontrada pela leitura visual.' }]);
+    });
+    ipcMain.removeHandler('vision:analyze');
+    ipcMain.handle('vision:analyze', (_event, task) => {
+      if (task === 'triage') return JSON.stringify({ mark: true, reason: 'Possível linha duplicada.', quote: 'DO LIVRO' });
+      if (task === 'translate') return JSON.stringify({ text: 'Tradução do motor de IA.' });
+      return JSON.stringify({ text: 'Tradução conferida.', reason: 'Sentido do original corrigido.' });
+    });
+  });
+  await page.reload();
+  await page.locator('input[type=file][accept*="pdf"]').setInputFiles(pdfPath);
+  await page.getByRole('button', { name: 'Buscar e revisar problemas com IA' }).click();
+  await expect(page.getByText(/marcadas pela IA/)).toBeVisible();
+  await page.getByLabel('Só revisão por IA', { exact: true }).check();
+  await page.getByRole('button', { name: 'Pág. 002', exact: true }).click();
+  await page.getByText('Revisão visual · Conferir sugestões', { exact: true }).click();
+  await expect(page.getByText(/Possível linha duplicada/)).toBeVisible();
+  await page.getByLabel('Só revisão por IA', { exact: true }).uncheck();
+  assert.ok(await app.evaluate(() => globalThis.visualCalls.some(({ crop, review }) => crop && review)));
+  await expect(page.getByText('Linha encontrada pela leitura visual.')).toBeVisible();
+  await page.getByRole('button', { name: 'Revisão IA', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Revisão IA', exact: true })).toHaveAttribute('aria-pressed', 'false');
+  await page.getByRole('button', { name: 'Revisão IA', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Revisão IA', exact: true })).toHaveAttribute('aria-pressed', 'true');
+
+  await field.focus();
+  await field.evaluate((element) => element.setSelectionRange(0, 3));
+  const initialText = await field.inputValue();
+  await page.getByRole('button', { name: 'Itálico', exact: true }).click();
+  await expect(field).toHaveValue(initialText);
+  const mirror = field.locator('xpath=preceding-sibling::div');
+  await expect(mirror.locator('span').first()).toHaveText(initialText.slice(0, 3));
+  await expect(mirror.locator('span').first()).toHaveCSS('font-style', 'italic');
+  await expect(mirror.locator('span').last()).toHaveCSS('font-style', 'normal');
+
+  const selectionScan = page.getByRole('img', { name: 'Página digitalizada 2', exact: true });
+  await page.getByRole('button', { name: 'Recuperar trecho', exact: true }).click();
+  await selectionScan.scrollIntoViewIfNeeded();
+  const area = await selectionScan.boundingBox();
+  await page.mouse.move(area.x + area.width * 0.2, area.y + area.height * 0.1);
+  await page.mouse.down();
+  await page.mouse.move(area.x + area.width * 0.55, area.y + area.height * 0.2, { steps: 6 });
+  await page.mouse.up();
+  await page.getByRole('button', { name: 'Ler seleção com IA', exact: true }).click();
+  await expect(page.getByText('Abra Conferir sugestões para revisar as linhas encontradas.')).toBeVisible();
+  await expect(field).toHaveValue(initialText);
+
+  await editionButton.click();
+  await page.getByRole('combobox', { name: 'Motor da tradução' }).selectOption('ai');
+  await page.getByRole('button', { name: 'Traduzir página', exact: true }).click();
+  await expect(field).toHaveValue('Tradução do motor de IA.');
+  await page.getByRole('button', { name: 'Revisar tradução da página com IA', exact: true }).click();
+  await page.getByText(/^Sugestões da IA nesta página/).click();
+  await expect(field).toHaveValue('Tradução do motor de IA.');
+  await page.getByRole('button', { name: 'Aplicar sugestão', exact: true }).first().click();
+  await expect(field).toHaveValue('Tradução conferida.');
+  await field.focus();
+  await page.getByRole('button', { name: 'Excluir caixa selecionada', exact: true }).click();
+  await page.getByRole('button', { name: 'Voltar ao OCR original' }).click();
+  await expect(field).not.toHaveValue('Tradução conferida.');
+  await editionButton.click();
+  await expect(page.getByRole('button', { name: 'Traduzir página', exact: true })).toBeDisabled();
   assert.deepEqual(errors, []);
   console.log('Desktop: tradução offline, edição independente, exportação e restauração passaram.');
 } finally {

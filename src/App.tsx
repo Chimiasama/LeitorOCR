@@ -1,3 +1,5 @@
+import { formatsAfterEdit } from './lib/textFormatting';
+import { askLocalAi } from './lib/localAi';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -22,7 +24,7 @@ import { matchSavedBook, readProgress, readProgressPages, rememberBook, saveProg
 import { backgroundAvailable, backgroundOcr, pageFromBackground, startBackgroundOcr, type BackgroundStatus } from './lib/backgroundOcr';
 import { SavedBooks } from './components/SavedBooks';
 import { useUndoHistory } from './lib/useUndoHistory';
-import { compareVisualLine } from './lib/visualReview';
+import { compareVisualLine, locateVisualIssue } from './lib/visualReview';
 import { recognizeVision, type VisionSettings } from './lib/visionOcr';
 import { MAX_OCR_WORKERS, recognizePage } from './lib/localOcr';
 import { formatOcrDiagnostics, type OcrSample } from './lib/ocrDiagnostics';
@@ -31,7 +33,7 @@ import { addSearchableLayer } from './lib/preservePdf';
 import { shareExport, usesNativeExports } from './lib/saveExport';
 import { buildFaithfulPdf } from './lib/pdfReconstructor';
 import { generateSampleScannedPdf } from './lib/sampleScannedPdf';
-import { insertBlocksInReadingOrder, mergeOcrRegion } from './lib/mergeOcrRegion';
+import { insertBlocksInReadingOrder, mergeOcrRegion, pageCoordinates } from './lib/mergeOcrRegion';
 import { PageInspector, type InspectorView } from './components/PageInspector';
 import { TranslationEditor } from './components/TranslationEditor';
 import { FontCatalogView } from './components/FontCatalogView';
@@ -89,6 +91,7 @@ export default function App() {
 
   const [pageActions, setPageActions] = useState<number | null>(null);
   const [isReadingRegion, setIsReadingRegion] = useState(false);
+  const [onlyAiReview, setOnlyAiReview] = useState(false);
   const [onlyErrors, setOnlyErrors] = useState(false);
   const pageJumpRef = useRef<HTMLInputElement>(null);
   const inspectorRef = useRef<HTMLElement>(null);
@@ -101,6 +104,9 @@ export default function App() {
   const [isPaused, setIsPaused] = useState(false);
   const [ocrWorkers, setOcrWorkers] = useState(1);
   const [ocrEngine, setOcrEngine] = useState('classic');
+  const [translationWorking, setTranslationWorking] = useState(false);
+  const [triage, setTriage] = useState<{ done: number; total: number; marked: number }>();
+  const [triageNotice, setTriageNotice] = useState('');
   const [reviewingVisual, setReviewingVisual] = useState(false);
   const [visionSettings, setVisionSettings] = useState<VisionSettings>();
   const [visionError, setVisionError] = useState('');
@@ -232,6 +238,8 @@ export default function App() {
       if (!isMountedRef.current) return;
       setDocMeta(meta);
       currentDocument.current = id;
+      setTriageNotice('');
+      setOnlyAiReview(false);
       setDocumentId(id);
       checkpointRef.current = restored ?? new Map();
       if (!restored) setProgressNotice('O armazenamento local está indisponível. Exporte seu trabalho antes de fechar.');
@@ -266,7 +274,7 @@ export default function App() {
       if (page.status === 'processing' ||
         (page.status === 'pending' && !page.illustrations.length && !page.visualReview && !previous)) return false;
       return !previous || previous.status !== page.status || previous.imageTextLayer !== page.imageTextLayer || previous.textBlocks !== page.textBlocks ||
-        previous.illustrations !== page.illustrations || previous.visualReview !== page.visualReview || previous.errorMessage !== page.errorMessage;
+        previous.illustrations !== page.illustrations || previous.visualReview !== page.visualReview || previous.aiTriageHash !== page.aiTriageHash || previous.errorMessage !== page.errorMessage;
     });
     if (!changed.length) return;
     for (const page of changed) saved.set(page.pageNumber, { ...page, previewImageUrl: undefined });
@@ -360,6 +368,8 @@ export default function App() {
     }
     if (currentDocument.current === id) {
       currentDocument.current = null;
+      setTriageNotice('');
+      setOnlyAiReview(false);
       setDocumentId(null);
       setDocMeta(null);
       setPages([]);
@@ -673,7 +683,7 @@ export default function App() {
         p.pageNumber === pageNumber
           ? {
               ...p,
-              textBlocks: p.textBlocks.map((b) => (b.id === blockId ? { ...b, ...patch, lines: patch.text === undefined ? patch.lines ?? b.lines : undefined } : b)),
+              textBlocks: p.textBlocks.map((b) => (b.id === blockId ? { ...b, ...patch, formats: patch.text === undefined ? patch.formats ?? b.formats : formatsAfterEdit(b, patch.text), lines: patch.text === undefined ? patch.lines ?? b.lines : undefined } : b)),
             }
           : p,
       ),
@@ -752,6 +762,53 @@ export default function App() {
           : p,
       ),
     );
+  };
+
+  const readVisualArea = async (pdf: NonNullable<typeof pdfHandleRef.current>['pdfDoc'], pageNumber: number, selection?: OcrSelection) => {
+    const box = selection?.box;
+    const rendered = await renderPdfPageForOcr(pdf, pageNumber, Math.max(box ? 450 : 300, targetDpi),
+      !!box, box, selection?.polygon);
+    const height = rendered.heightPt * (box ? (box.ymax - box.ymin) / 1000 : 1);
+    const result = await recognizeVision(rendered.dataUrl, height, resolveFontKey(fontHint), languageMode, !!box, true);
+    return result.blocks.map((block) => ({
+      ...block, ...(box ? pageCoordinates(block, box) : {}), id: `sugestao-${crypto.randomUUID()}`,
+    }));
+  };
+
+  const reviewSelectedRegions = async (pageNumber: number, selections: OcrSelection[]) => {
+    const handle = pdfHandleRef.current;
+    const target = pages.find((page) => page.pageNumber === pageNumber);
+    if (!handle || !target || !visionSettings?.folder || busy) throw new Error('Configure a IA visual e aguarde a fila.');
+    setIsReadingRegion(true);
+    const failed: { selection: OcrSelection; message: string }[] = [];
+    const proposals: TextBlock[] = [];
+    let added = 0;
+    let duplicates = 0;
+    try {
+      for (const selection of selections) {
+        try {
+          const results = await readVisualArea(handle.pdfDoc, pageNumber, selection);
+          if (!results.length) throw new Error('Nenhuma linha legível. Ajuste a área ou digite o trecho.');
+          const lines = results.filter((block) => !compareVisualLine(block, [...target.textBlocks, ...proposals]).same);
+          if (!lines.length) duplicates++;
+          else { proposals.push(...lines); added++; }
+        } catch (error) {
+          failed.push({ selection, message: error instanceof Error ? error.message : 'Falha ao ler a seleção.' });
+        }
+      }
+      if (proposals.length && pdfHandleRef.current === handle) {
+        rememberPage(target);
+        setPages((previous) => previous.map((page) => page.pageNumber === pageNumber ? {
+          ...page, visualReview: {
+            ...page.visualReview, state: 'ready', error: undefined,
+            candidates: [...(page.visualReview?.candidates ?? []), ...proposals],
+          },
+        } : page));
+      }
+      return { added, duplicates, failed };
+    } finally {
+      setIsReadingRegion(false);
+    }
   };
 
   const handleOcrCropRegions = useCallback(
@@ -929,7 +986,7 @@ export default function App() {
     setSelectedPageNum(page);
     if (window.matchMedia('(max-width: 1023px)').matches) inspectorRef.current?.scrollIntoView();
   };
-  const busy = reviewingVisual || configuringVision || isReadingRegion || isOpeningPdf || isExporting || isRunning || pages.some((page) => page.status === 'processing');
+  const busy = translationWorking || reviewingVisual || configuringVision || isReadingRegion || isOpeningPdf || isExporting || isRunning || pages.some((page) => page.status === 'processing');
   const canStartPending = isPaused && (backgroundAvailable || pendingQueueRef.current.length > 0) ||
     pages.some((page) => page.status === 'pending' && page.pageNumber >= rangeStart && page.pageNumber <= rangeEnd);
 
@@ -938,7 +995,7 @@ export default function App() {
     const snapshot = takeUndo();
     if (!snapshot) return;
     setPages((previous) => previous.map((page) => page.pageNumber === snapshot.pageNumber
-      ? { ...page, ...snapshot, errorMessage: snapshot.errorMessage, imageTextLayer: snapshot.imageTextLayer, ocrEngine: snapshot.ocrEngine, visualReview: snapshot.visualReview } : page));
+      ? { ...page, ...snapshot, errorMessage: snapshot.errorMessage, imageTextLayer: snapshot.imageTextLayer, ocrEngine: snapshot.ocrEngine, visualReview: snapshot.visualReview, aiTriageHash: snapshot.aiTriageHash } : page));
     setQueueError(null);
     setOnlyErrors(false);
     selectPage(snapshot.pageNumber);
@@ -958,6 +1015,81 @@ export default function App() {
     setPageActions(null);
   };
 
+  const triagePages = async () => {
+    const handle = pdfHandleRef.current;
+    if (!handle || busy || !visionSettings?.folder) return;
+    const candidates = pages.filter((page) => page.status === 'done' && !page.visualReview &&
+      page.textBlocks.some(({ text }) => text.trim()));
+    if (!candidates.length) return;
+    pauseRequestedRef.current = false;
+    setReviewingVisual(true);
+    setTriageNotice('');
+    let done = 0;
+    let marked = 0;
+    let checked = 0;
+    let failed = 0;
+    let firstError = '';
+    setTriage({ done, total: candidates.length, marked });
+    try {
+      for (const page of candidates) {
+        if (pauseRequestedRef.current || pdfHandleRef.current !== handle) break;
+        const original = page.textBlocks.map(({ text }) => text.trim()).filter(Boolean).join('\n\n');
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('recorte-v1\n' + original));
+        const hash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+        if (page.aiTriageHash !== hash) {
+          try {
+            const excerpts = original.match(/[^]{1,2000}(?:\s|$)|[^]{1,2000}/gu) ?? [];
+            const findings: { reason: string; box?: NormalizedBox }[] = [];
+            for (const excerpt of excerpts) {
+              const { reason, quote } = await askLocalAi('triage', excerpt);
+              if (pdfHandleRef.current !== handle) return;
+              if (reason) findings.push({ reason, box: locateVisualIssue(page.textBlocks, quote) });
+            }
+            let visualReview: PageOcrResult['visualReview'];
+            if (findings.length) {
+              const reason = [...new Set(findings.map((finding) => finding.reason))].join(' · ');
+              const boxes = [...new Map(findings.flatMap(({ box }) => box ? [[JSON.stringify(box), box]] as const : [])).values()];
+              const areas = findings.some((finding) => !finding.box) ? [undefined] : boxes.map((box) => ({ box }));
+              const lines: TextBlock[] = [];
+              let error: string | undefined;
+              for (const area of areas) {
+                try {
+                  const results = await readVisualArea(handle.pdfDoc, page.pageNumber, area);
+                  if (!results.length) throw new Error('A IA não encontrou linhas legíveis na imagem.');
+                  for (const result of results) {
+                    if (!compareVisualLine(result, lines).same) lines.push(result);
+                  }
+                } catch (err) {
+                  error ||= err instanceof Error ? err.message : 'Falha na releitura da imagem.';
+                }
+                if (pdfHandleRef.current !== handle) return;
+              }
+              visualReview = { state: lines.length ? 'ready' : 'error', reason, candidates: lines, error };
+              marked++;
+            }
+            if (pdfHandleRef.current !== handle) return;
+            setPages((previous) => previous.map((item) => item.pageNumber === page.pageNumber &&
+              item.textBlocks === page.textBlocks && !item.visualReview
+              ? { ...item, aiTriageHash: hash, visualReview } : item));
+            checked++;
+          } catch (error) {
+            failed++;
+            firstError ||= error instanceof Error ? error.message : 'Tente novamente.';
+          }
+        }
+        setTriage({ done: ++done, total: candidates.length, marked });
+      }
+      if (pdfHandleRef.current === handle) {
+        setTriageNotice(`${checked} páginas verificadas agora · ${marked} marcadas pela IA.` +
+          (failed ? ` ${failed} com falha. ${firstError}` : '') +
+          (pauseRequestedRef.current ? ' Triagem pausada.' : ''));
+      }
+    } finally {
+      setReviewingVisual(false);
+      setTriage(undefined);
+    }
+  };
+
   const runVisualReview = async () => {
     const handle = pdfHandleRef.current;
     if (!handle || !visionSettings?.folder || busy || !markedVisualPages.length) return;
@@ -967,16 +1099,14 @@ export default function App() {
       for (const page of markedVisualPages) {
         if (pauseRequestedRef.current || pdfHandleRef.current !== handle) break;
         try {
-          const dpi = Math.max(300, targetDpi);
-          const rendered = await renderPdfPageForOcr(handle.pdfDoc, page.pageNumber, dpi);
-          const result = await recognizeVision(rendered.dataUrl, rendered.heightPt, resolveFontKey(fontHint), languageMode, false, true);
+          const candidates = await readVisualArea(handle.pdfDoc, page.pageNumber);
           if (pdfHandleRef.current !== handle) break;
           setPages((previous) => previous.map((item) => item.pageNumber === page.pageNumber
-            ? { ...item, visualReview: { state: 'ready', candidates: result.blocks } } : item));
+            ? { ...item, visualReview: { ...item.visualReview, state: 'ready', candidates, error: undefined } } : item));
         } catch (error) {
           if (pdfHandleRef.current !== handle) break;
           setPages((previous) => previous.map((item) => item.pageNumber === page.pageNumber
-            ? { ...item, visualReview: { state: 'error', error: error instanceof Error ? error.message : 'Falha na revisão visual.' } } : item));
+            ? { ...item, visualReview: { ...item.visualReview, state: 'error', error: error instanceof Error ? error.message : 'Falha na revisão visual.' } } : item));
         }
       }
     } finally {
@@ -997,9 +1127,10 @@ export default function App() {
       const textBlocks = match
         ? item.textBlocks.map((block) => {
           if (block.id !== match.block.id) return block;
-          if (match.lineIndex === undefined) return { ...block, text: candidate.text, lines: undefined };
+          if (match.lineIndex === undefined) return { ...block, text: candidate.text, formats: formatsAfterEdit(block, candidate.text), lines: undefined };
           const lines = block.lines?.map((line, index) => index === match.lineIndex ? { ...line, text: candidate.text } : line);
-          return { ...block, lines, text: lines?.map(({ text }) => text).join(' ') ?? block.text };
+          const text = lines?.map(({ text }) => text).join(' ') ?? block.text;
+          return { ...block, lines, text, formats: formatsAfterEdit(block, text) };
         })
         : insertBlocksInReadingOrder(item.textBlocks, [added]);
       return { ...item, textBlocks, visualReview, status: 'done', imageTextLayer: false, errorMessage: undefined };
@@ -1007,7 +1138,8 @@ export default function App() {
   };
 
   const translationOpen = isDesktop && !!documentId && translationDocument === documentId;
-  const reviewPages = onlyErrors && !translationOpen ? pages.filter((page) => page.status === 'error') : pages;
+  const reviewPages = translationOpen ? pages : pages.filter((page) => (!onlyErrors || page.status === 'error') &&
+    (!onlyAiReview || !!page.visualReview));
   const previousPage = reviewPages.reduce<number | undefined>((previous, page) =>
     page.pageNumber < selectedPageNum ? page.pageNumber : previous, undefined);
   const nextPage = reviewPages.find((page) => page.pageNumber > selectedPageNum)?.pageNumber;
@@ -1483,12 +1615,25 @@ export default function App() {
                     </button>
                   )}
 
-                  {isDesktop && (reviewingVisual || markedVisualPages.length > 0) && (
+                  {isDesktop && !translationOpen && (
+                    <div className="space-y-1 text-xs">
+                      <button type="button" disabled={busy || !visionSettings?.folder ||
+                        !pages.some((page) => page.status === 'done' && !page.visualReview && page.textBlocks.some(({ text }) => text.trim()))}
+                        onClick={() => void triagePages()}
+                        className="min-h-9 w-full rounded border border-blue-300 px-2 text-blue-900 disabled:opacity-50">
+                        Buscar e revisar problemas com IA
+                      </button>
+                      {triage ? <p role="status">Triagem · {triage.done} de {triage.total} páginas · {triage.marked} marcadas</p> :
+                        triageNotice && <p role="status">{triageNotice}</p>}
+                    </div>
+                  )}
+
+                  {isDesktop && !translationOpen && (reviewingVisual || markedVisualPages.length > 0) && (
                     <div className="space-y-1 text-xs">
                       {reviewingVisual ? (
                         <button type="button" onClick={() => { pauseRequestedRef.current = true; }}
                           className="min-h-9 w-full rounded border border-blue-300 bg-blue-50 px-2 text-blue-900">
-                          Pausar revisão depois desta página
+                          {triage ? 'Pausar triagem depois desta página' : 'Pausar revisão depois desta página'}
                         </button>
                       ) : (
                         <button type="button" disabled={busy || !visionSettings?.folder} onClick={() => void runVisualReview()}
@@ -1501,7 +1646,7 @@ export default function App() {
                   )}
 
                   <section aria-label="Lista de páginas" className="overflow-hidden rounded-lg border border-slate-200">
-                    <form className="flex items-center gap-2 border-b px-3 py-2 text-xs" onSubmit={(event) => {
+                    <form className="flex flex-wrap items-center gap-2 border-b px-3 py-2 text-xs" onSubmit={(event) => {
                       event.preventDefault();
                       const page = pageJumpRef.current?.valueAsNumber;
                       if (page && page >= 1 && page <= docMeta.totalPages) selectPage(page);
@@ -1510,9 +1655,19 @@ export default function App() {
                         aria-label="Número da página" placeholder="Página" className="w-20 rounded border px-2 py-1.5" />
                       <button className="rounded bg-slate-100 px-2 py-1.5">Ir</button>
                       <label className="ml-auto flex items-center gap-1.5">
-                        <input type="checkbox" checked={onlyErrors} onChange={(event) => setOnlyErrors(event.target.checked)} />
+                        <input type="checkbox" checked={onlyErrors} onChange={(event) => {
+                          setOnlyErrors(event.target.checked);
+                          if (event.target.checked) setOnlyAiReview(false);
+                        }} />
                         Só erros
                       </label>
+                      {isDesktop && !translationOpen && <label className="flex items-center gap-1.5">
+                        <input type="checkbox" checked={onlyAiReview} onChange={(event) => {
+                          setOnlyAiReview(event.target.checked);
+                          if (event.target.checked) setOnlyErrors(false);
+                        }} />
+                        Só revisão por IA
+                      </label>}
                     </form>
                     {/* Compact Page Queue Table */}
                     <div className="max-h-48 lg:max-h-72 overflow-y-auto divide-y divide-slate-100">
@@ -1749,7 +1904,9 @@ export default function App() {
                   pages={pages}
                   previousPage={previousPage}
                   nextPage={nextPage}
-                  busy={busy}
+                  busy={busy && !translationWorking}
+                  onWorking={setTranslationWorking}
+                  aiAvailable={!!visionSettings?.folder}
                   onSelectPage={selectPage}
                   onExit={() => setTranslationDocument(null)}
                   onDownloadText={(text) => triggerDownload(
@@ -1782,6 +1939,7 @@ export default function App() {
                     Revisão visual · {activePage.visualReview.state === 'ready' ? 'Conferir sugestões'
                       : activePage.visualReview.state === 'error' ? 'Falha na leitura' : 'Marcada'}
                   </summary>
+                  {activePage.visualReview.reason && <p className="mt-2 break-words">Motivo sugerido pela IA · {activePage.visualReview.reason}</p>}
                   {activePage.visualReview.error && <p role="alert" className="mt-2 break-words text-red-700">{activePage.visualReview.error}</p>}
                   {activePage.visualReview.state === 'ready' && (() => {
                     const suggestions = (activePage.visualReview.candidates ?? [])
@@ -1801,7 +1959,7 @@ export default function App() {
                           </li>
                         ))}
                       </ul>
-                    ) : <p className="mt-2">A revisão terminou sem sugestões pendentes.</p>;
+                    ) : <p className="mt-2">Sem sugestões pendentes. Confira a imagem se o problema ainda estiver visível.</p>;
                   })()}
                 </details>}
                 <PageInspector
@@ -1828,6 +1986,8 @@ export default function App() {
                   onDeleteTextBlock={handleDeleteTextBlock}
                   onReplacePageBlocks={handleReplacePageBlocks}
                   onMarkImagePage={markImagePage}
+                  onToggleReview={isDesktop ? () => toggleVisualReview(activePage) : undefined}
+                  onReadVisualRegions={isDesktop && visionSettings?.folder ? reviewSelectedRegions : undefined}
                   onAddIllustration={handleAddIllustration}
                   onDeleteIllustration={handleDeleteIllustration}
                   onOcrCropRegions={handleOcrCropRegions}

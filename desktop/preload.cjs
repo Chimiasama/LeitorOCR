@@ -6,5 +6,6 @@ contextBridge.exposeInMainWorld('leitorocrVision', {
   setCpu: (cpu) => ipcRenderer.invoke('vision:set-cpu', cpu),
   recognize: (dataUrl, segment, language, review) => ipcRenderer.invoke('vision:recognize', dataUrl, segment, language, review),
   verifyText: (dataUrl) => ipcRenderer.invoke('vision:verify-text', dataUrl),
+  analyze: (task, source, translation) => ipcRenderer.invoke('vision:analyze', task, source, translation),
   stop: () => ipcRenderer.invoke('vision:stop'),
 });

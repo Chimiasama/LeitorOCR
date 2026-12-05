@@ -28,3 +28,19 @@ export function compareVisualLine(candidate: TextBlock, blocks: TextBlock[]) {
   }
   return { same: false, match };
 }
+
+export function locateVisualIssue(blocks: TextBlock[], quote: string): NormalizedBox | undefined {
+  const phrase = comparable(quote).toLocaleLowerCase();
+  if (!phrase) return;
+  const contains = (text: string) => comparable(text).toLocaleLowerCase().includes(phrase);
+  const matches = blocks.filter((block) => contains(block.text) || block.lines?.some((line) => contains(line.text)));
+  if (matches.length !== 1) return;
+  const block = matches[0];
+  const exactLine = block.lines?.filter((line) => contains(line.text));
+  const line = exactLine?.length === 1 ? exactLine[0] : block;
+  const padY = Math.max(9, Math.min(28, (line.ymax - line.ymin) * 0.75));
+  return {
+    xmin: Math.max(0, block.xmin - 24), xmax: Math.min(1000, block.xmax + 24),
+    ymin: Math.max(0, line.ymin - padY), ymax: Math.min(1000, line.ymax + padY),
+  };
+}
