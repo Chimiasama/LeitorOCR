@@ -211,24 +211,156 @@ public class OcrService extends Service {
                 .put("heightPt", page.getHeight()).put("width", width).put("height", height).put("blank", blank);
             if (!enhance && dark == 0 && isWhitePage(bitmap)) return result;
             if (enhance) {
-                int[] row = new int[width];
-                for (int y = 0; y < height; y++) {
-                    bitmap.getPixels(row, 0, width, 0, y, width, 1);
-                    for (int x = 0; x < width; x++) {
-                        int level = (Color.red(row[x]) + Color.green(row[x]) + Color.blue(row[x])) / 3;
-                        int value = Math.max(0, Math.min(255, (level - 40) * 255 / 185));
-                        row[x] = Color.rgb(value, value, value);
-                    }
-                    bitmap.setPixels(row, 0, width, 0, y, width, 1);
-                }
+                byte[] gray = buildWatermarkCleanedGray(bitmap, width, height);
+                bitmap.recycle();
+                bitmap = null;
+                tess.setImage(gray, width, height, 1, width);
+            } else {
+                tess.setImage(bitmap);
             }
-            tess.setImage(bitmap);
             tess.setVariable("user_defined_dpi", Integer.toString(Math.max(70, Math.round(scale * 72))));
             String hocr = tess.getHOCRText(0);
             return result.put("hocr", hocr == null ? "" : hocr);
         } finally {
             tess.clear();
-            bitmap.recycle();
+            if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
         }
+    }
+
+    private byte[] buildWatermarkCleanedGray(Bitmap bitmap, int width, int height) {
+        int[] row = new int[width];
+        byte[] lum = new byte[width * height];
+        for (int y = 0; y < height; y++) {
+            bitmap.getPixels(row, 0, width, 0, y, width, 1);
+            int rowOffset = y * width;
+            for (int x = 0; x < width; x++) {
+                int px = row[x];
+                int r = Color.red(px);
+                int g = Color.green(px);
+                int b = Color.blue(px);
+                int lightest = Math.max(r, Math.max(g, b));
+                int darkest = Math.min(r, Math.min(g, b));
+                int chroma = lightest - darkest;
+                float light = lightest + chroma * 0.65f * Math.min(1f, lightest / 136f);
+                int gray = Math.max(0, Math.min(255, Math.round((light - 58f) * 255f / 160f)));
+                lum[rowOffset + x] = (byte) gray;
+            }
+        }
+        if (width < 16 || height < 16) return lum;
+
+        int block = Math.max(3, Math.min(6, Math.round(Math.max(width, height) / 480f)));
+        int dsW = Math.max(1, (width + block - 1) / block);
+        int dsH = Math.max(1, (height + block - 1) / block);
+        int[] ds = new int[dsW * dsH];
+
+        for (int dy = 0; dy < dsH; dy++) {
+            int y0 = dy * block;
+            int y1 = Math.min(height, y0 + block);
+            for (int dx = 0; dx < dsW; dx++) {
+                int x0 = dx * block;
+                int x1 = Math.min(width, x0 + block);
+                int maxVal = 0;
+                for (int y = y0; y < y1; y++) {
+                    int off = y * width;
+                    for (int x = x0; x < x1; x++) {
+                        int v = lum[off + x] & 0xFF;
+                        if (v > maxVal) maxVal = v;
+                    }
+                }
+                ds[dy * dsW + dx] = maxVal;
+            }
+        }
+
+        int[] dilateH = new int[dsW * dsH];
+        int[] dilateV = new int[dsW * dsH];
+        int[] bg = new int[dsW * dsH];
+        int rDil = 3;
+        for (int y = 0; y < dsH; y++) {
+            int rOff = y * dsW;
+            for (int x = 0; x < dsW; x++) {
+                int m = 0;
+                for (int k = Math.max(0, x - rDil); k <= Math.min(dsW - 1, x + rDil); k++) {
+                    if (ds[rOff + k] > m) m = ds[rOff + k];
+                }
+                dilateH[rOff + x] = m;
+            }
+        }
+        for (int y = 0; y < dsH; y++) {
+            for (int x = 0; x < dsW; x++) {
+                int m = 0;
+                for (int k = Math.max(0, y - rDil); k <= Math.min(dsH - 1, y + rDil); k++) {
+                    int v = dilateH[k * dsW + x];
+                    if (v > m) m = v;
+                }
+                dilateV[y * dsW + x] = m;
+            }
+        }
+        for (int y = 0; y < dsH; y++) {
+            for (int x = 0; x < dsW; x++) {
+                int sum = 0;
+                int count = 0;
+                for (int ky = Math.max(0, y - 1); ky <= Math.min(dsH - 1, y + 1); ky++) {
+                    for (int kx = Math.max(0, x - 1); kx <= Math.min(dsW - 1, x + 1); kx++) {
+                        sum += dilateV[ky * dsW + kx];
+                        count++;
+                    }
+                }
+                bg[y * dsW + x] = Math.round((float) sum / count);
+            }
+        }
+
+        for (int y = 0; y < height; y++) {
+            float fy = Math.min(dsH - 1, (float) y / block);
+            int y0 = (int) fy;
+            int y1 = Math.min(dsH - 1, y0 + 1);
+            float ty = fy - y0;
+            int off = y * width;
+            for (int x = 0; x < width; x++) {
+                float fx = Math.min(dsW - 1, (float) x / block);
+                int x0 = (int) fx;
+                int x1 = Math.min(dsW - 1, x0 + 1);
+                float tx = fx - x0;
+                float localBg =
+                    bg[y0 * dsW + x0] * (1f - tx) * (1f - ty) +
+                    bg[y0 * dsW + x1] * tx * (1f - ty) +
+                    bg[y1 * dsW + x0] * (1f - tx) * ty +
+                    bg[y1 * dsW + x1] * tx * ty;
+                float denom = Math.max(92f, localBg);
+                int ratio = Math.min(255, Math.round(((lum[off + x] & 0xFF) * 255f) / denom));
+                lum[off + x] = (byte) ratio;
+            }
+        }
+
+        byte[] nearInk = new byte[width * height];
+        for (int y = 0; y < height; y++) {
+            int yMin = Math.max(0, y - 2);
+            int yMax = Math.min(height - 1, y + 2);
+            int off = y * width;
+            for (int x = 0; x < width; x++) {
+                if ((lum[off + x] & 0xFF) >= 105) continue;
+                int xMin = Math.max(0, x - 2);
+                int xMax = Math.min(width - 1, x + 2);
+                for (int ky = yMin; ky <= yMax; ky++) {
+                    int kRow = ky * width;
+                    for (int kx = xMin; kx <= xMax; kx++) {
+                        nearInk[kRow + kx] = 1;
+                    }
+                }
+            }
+        }
+
+        for (int p = 0; p < lum.length; p++) {
+            int ratio = lum[p] & 0xFF;
+            int cleaned;
+            if (ratio >= 212) {
+                cleaned = 255;
+            } else if (nearInk[p] == 0 && ratio >= 122) {
+                cleaned = Math.min(255, 224 + Math.round(((ratio - 122) / 90f) * 31f));
+            } else {
+                cleaned = Math.max(0, Math.min(255, Math.round(((ratio - 22) / 190f) * 255f)));
+            }
+            lum[p] = (byte) cleaned;
+        }
+        return lum;
     }
 }

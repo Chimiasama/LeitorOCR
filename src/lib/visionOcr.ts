@@ -8,7 +8,7 @@ declare global {
       settings(): Promise<VisionSettings>;
       chooseFolder(): Promise<VisionSettings>;
       setCpu(cpu: boolean): Promise<VisionSettings>;
-      recognize(image: string, segment: boolean, language: LanguageMode, review?: boolean): Promise<string>;
+      recognize(image: string, segment: boolean, language: LanguageMode, review?: boolean, watermark?: boolean): Promise<string>;
       verifyText(image: string): Promise<string>;
       analyze(task: 'triage' | 'translate' | 'review', source: string, translation: string): Promise<string>;
       stop(): Promise<void>;
@@ -61,9 +61,9 @@ export function parseVisionOutput(output: string, heightPt: number, font: FontKe
   return { kind: 'text', blocks };
 }
 
-export async function recognizeVision(image: string, heightPt: number, font: FontKey, language: LanguageMode, segment = false, review = false) {
+export async function recognizeVision(image: string, heightPt: number, font: FontKey, language: LanguageMode, segment = false, review = false, watermark = false) {
   if (!window.leitorocrVision) throw new Error('A leitura visual está disponível na versão para Windows.');
-  const result = parseVisionOutput(await window.leitorocrVision.recognize(image, segment, language, review), heightPt, font);
+  const result = parseVisionOutput(await window.leitorocrVision.recognize(image, segment, language, review, watermark), heightPt, font);
   if (!segment && !review && result.kind === 'text' && result.blocks.length <= 3 &&
     result.blocks.reduce((length, block) => length + block.text.length, 0) <= 45) {
     const verification = await window.leitorocrVision.verifyText(image);

@@ -40,6 +40,7 @@ class OcrConfig:
     min_confidence: int = 25
     mode: str = "searchable_overlay"  # "searchable_overlay" ou "reconstruct_clean"
     deskew: bool = True
+    remove_watermark: bool = False
     batch_size: int = 20  # 0 = desativa divisão em lotes
     work_dir: str = ""
     keep_chunks: bool = False
@@ -64,16 +65,45 @@ def estimate_skew_angle(gray: np.ndarray) -> float:
     return float(angle)
 
 
+def suppress_watermark_background(rgb_image: np.ndarray) -> np.ndarray:
+    """
+    Atenua marcas d'água coloridas ou cinzas e texturas de fundo usando envelope morfológico
+    local (fechamento + divisão de iluminação), mantendo os traços escuros do texto nítidos.
+    """
+    rgb_f = rgb_image.astype(np.float32)
+    lightest = np.max(rgb_f, axis=2)
+    darkest = np.min(rgb_f, axis=2)
+    chroma = lightest - darkest
+    lifted = lightest + chroma * 0.65 * np.minimum(1.0, lightest / 136.0)
+    gray = np.clip((lifted - 58.0) * (255.0 / 160.0), 0, 255).astype(np.uint8)
+
+    ksize = max(15, min(41, (max(gray.shape[:2]) // 70) | 1))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+    background = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel)
+    background = np.maximum(background, 92).astype(np.uint8)
+    normalized = cv2.divide(gray, background, scale=255)
+    dark_mask = (normalized < 105).astype(np.uint8)
+    near_ink = cv2.dilate(dark_mask, np.ones((5, 5), np.uint8)) > 0
+    watermark_zone = (~near_ink) & (normalized >= 122)
+    normalized = np.where((normalized >= 212) | watermark_zone, 255, normalized).astype(np.uint8)
+    return normalized
+
+
 def preprocess_for_complex_fonts(
-    rgb_image: np.ndarray, complex_fonts: bool, apply_deskew: bool
+    rgb_image: np.ndarray, complex_fonts: bool, apply_deskew: bool, remove_watermark: bool = False
 ) -> Tuple[np.ndarray, float]:
     """
     Pré-processamento fotométrico calibrado para maximizar a acurácia do Tesseract em:
       - Fontes góticas / Fraktur / Blackletter
       - Impressões históricas com tinta desbotada ou papel amarelado
       - Diacríticos do português (ç, ã, õ, á, ê, ó)
+      - Textos sobre marcas d'água ou carimbos claros (--remove-watermark)
     """
-    gray = cv2.cvtColor(rgb_image, cv2.COLOR_RGB2GRAY)
+    gray = (
+        suppress_watermark_background(rgb_image)
+        if remove_watermark
+        else cv2.cvtColor(rgb_image, cv2.COLOR_RGB2GRAY)
+    )
 
     skew_angle = 0.0
     if apply_deskew:
@@ -224,7 +254,7 @@ def process_batch_chunk(
         pix = None
 
         processed_img, _ = preprocess_for_complex_fonts(
-            rgb, cfg.complex_fonts, cfg.deskew
+            rgb, cfg.complex_fonts, cfg.deskew, cfg.remove_watermark
         )
         pil_img = Image.fromarray(processed_img)
 
@@ -372,7 +402,7 @@ def process_large_pdf(cfg: OcrConfig) -> None:
             for chunk in iter(lambda: source.read(1024 * 1024), b""):
                 digest.update(chunk)
         options = (effective_dpi, lang_string, tess_config, cfg.complex_fonts,
-                   cfg.deskew, cfg.mode, cfg.batch_size, cfg.min_confidence)
+                   cfg.deskew, cfg.remove_watermark, cfg.mode, cfg.batch_size, cfg.min_confidence)
         digest.update(repr(options).encode("utf-8"))
         work_dir = os.path.join(cfg.work_dir, f"v2-{digest.hexdigest()}")
 
@@ -469,6 +499,11 @@ def parse_args() -> OcrConfig:
         help="Desativa correção automática de inclinação",
     )
     parser.add_argument(
+        "--remove-watermark",
+        action="store_true",
+        help="Remove marcas d'água cinzas/coloridas e fundos texturizados antes do OCR",
+    )
+    parser.add_argument(
         "--min-conf",
         type=int,
         default=25,
@@ -484,6 +519,7 @@ def parse_args() -> OcrConfig:
         complex_fonts=args.complex_fonts,
         mode=args.mode,
         deskew=not args.no_deskew,
+        remove_watermark=args.remove_watermark,
         min_confidence=args.min_conf,
         batch_size=max(0, args.batch_size),
         work_dir=args.work_dir,

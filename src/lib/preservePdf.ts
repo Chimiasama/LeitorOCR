@@ -29,6 +29,37 @@ export async function addSearchableLayer(
   return pdf.save({ useObjectStreams: true });
 }
 
+const LIGATURES: Record<string, string> = {
+  '\uFB00': 'ff',
+  '\uFB01': 'fi',
+  '\uFB02': 'fl',
+  '\uFB03': 'ffi',
+  '\uFB04': 'ffl',
+  '\uFB05': 'st',
+  '\uFB06': 'st',
+  '\u017F': 's',
+  '\u2022': '-',
+  '\u25CF': '-',
+  '\u00A0': ' ',
+};
+
+function makeSafeTextForFont(font: PDFFont, raw: string): string {
+  const normalized = raw
+    .normalize('NFC')
+    .replace(/[\uFB00-\uFB06\u017F\u2022\u25CF\u00A0]/gu, (ch) => LIGATURES[ch] ?? ch)
+    .replace(/[\u0000-\u0008\u000B-\u001F\u007F]/gu, '');
+  let out = '';
+  for (const ch of normalized) {
+    try {
+      font.encodeText(ch);
+      out += ch;
+    } catch {
+      out += ' ';
+    }
+  }
+  return out;
+}
+
 export function drawSearchablePage(
   output: PDFPage,
   font: PDFFont,
@@ -42,6 +73,8 @@ export function drawSearchablePage(
       return { ...block, text, ymin: block.ymin + height * lineIndex, ymax: block.ymin + height * (lineIndex + 1) };
     });
     for (const line of lines) {
+      const safeText = makeSafeTextForFont(font, line.text);
+      if (!safeText.trim()) continue;
       const baseline = line.ymin + (line.ymax - line.ymin) * 0.84;
       const [x, y] = point(line.xmin, baseline);
       const [rightX, rightY] = point(line.xmax, baseline);
@@ -49,9 +82,9 @@ export function drawSearchablePage(
       const [topX, topY] = point(line.xmin, line.ymin);
       const [bottomX, bottomY] = point(line.xmin, line.ymax);
       const height = Math.hypot(bottomX - topX, bottomY - topY);
-      const size = fittedSize(font, line.text, width, height);
+      const size = fittedSize(font, safeText, width, height);
       if (size <= 0) continue;
-      output.drawText(line.text, {
+      output.drawText(safeText, {
         x, y, size, font, opacity: 0,
         rotate: degrees(Math.atan2(rightY - y, rightX - x) * 180 / Math.PI),
       });
@@ -60,5 +93,9 @@ export function drawSearchablePage(
 }
 
 function fittedSize(font: PDFFont, text: string, width: number, height: number) {
-  return Math.min(height, width / Math.max(1, font.widthOfTextAtSize(text, 1)));
+  try {
+    return Math.min(height, width / Math.max(1, font.widthOfTextAtSize(text, 1)));
+  } catch {
+    return Math.min(height, width / Math.max(1, text.length * 0.5));
+  }
 }

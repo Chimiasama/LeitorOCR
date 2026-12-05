@@ -72,3 +72,34 @@ test('watermark processing brightens warm backgrounds and retains dark neutral i
   assert.equal(pixels[8], 255);
   assert.equal(pixels[3], 255);
 });
+
+test('watermark processing removes neutral-gray watermarks while preserving dark glyph strokes', () => {
+  const width = 48;
+  const height = 48;
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = (y * width + x) * 4;
+      const inWatermark = x >= 10 && x <= 38 && y >= 10 && y <= 38;
+      const isInk = x >= 20 && x <= 23 && y >= 16 && y <= 32;
+      const val = isInk ? 24 : inWatermark ? 148 : 250;
+      pixels[idx] = val;
+      pixels[idx + 1] = val;
+      pixels[idx + 2] = val;
+      pixels[idx + 3] = 255;
+    }
+  }
+  attenuateWatermark(pixels, width, height);
+  const watermarkOnlyIdx = (14 * width + 14) * 4;
+  const inkStrokeIdx = (24 * width + 21) * 4;
+  assert.ok(pixels[watermarkOnlyIdx] >= 225, `Expected watermark pixel lifted, got ${pixels[watermarkOnlyIdx]}`);
+  assert.ok(pixels[inkStrokeIdx] <= 70, `Expected dark ink retained, got ${pixels[inkStrokeIdx]}`);
+});
+
+test('watermark comparison pairs slightly shifted lines without duplicating suggestions', () => {
+  const original = parse('[{"bbox_2d":[100,50,450,95],"text":"A sombra cai"}]').blocks;
+  const filtered = parse('[{"bbox_2d":[135,54,485,96],"text":"A sombra cai."}]').blocks;
+  const candidates = compareWatermarkReadings(original, filtered);
+  assert.equal(candidates.length, 1);
+  assert.deepEqual(candidates[0].comparison, { source: 'filtered', originalText: 'A sombra cai' });
+});

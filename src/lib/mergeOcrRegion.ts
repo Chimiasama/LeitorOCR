@@ -58,3 +58,25 @@ export function insertBlocksInReadingOrder<T extends NormalizedBox>(existing: T[
   }
   return result;
 }
+
+export function replaceBlockWithOcr(
+  existing: TextBlock[],
+  targetBlockId: string,
+  recognized: TextBlock[],
+  region: NormalizedBox,
+  idPrefix: string,
+): TextBlock[] {
+  const mapped: TextBlock[] = recognized.map((block, index) => {
+    const lines = block.lines?.map((line) => ({ ...line, ...pageCoordinates(line, region) }));
+    const coords = pageCoordinates(block, region);
+    return {
+      ...block,
+      id: index === 0 ? targetBlockId : `${idPrefix}-${index}`,
+      ...coords,
+      lines,
+    };
+  });
+  if (!mapped.length) return existing;
+  const remaining = existing.filter((b) => b.id !== targetBlockId);
+  return insertBlocksInReadingOrder(remaining, mapped);
+}

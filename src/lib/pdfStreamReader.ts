@@ -131,6 +131,7 @@ export async function renderPdfPageForOcr(
   region?: NormalizedBox,
   polygon?: OcrSelection['polygon'],
   includeFiltered = false,
+  suppressWatermark = false,
 ): Promise<RenderedPageBitmap> {
   const page = await pdfDoc.getPage(pageNumber);
   const baseViewport = page.getViewport({ scale: 1 });
@@ -139,7 +140,7 @@ export async function renderPdfPageForOcr(
 
   const effectiveDpi = heavyEnhance ? Math.max(targetDpi, 360) : targetDpi;
   const desiredScale = effectiveDpi / 72;
-  const capPx = ocrPixelLimit(targetDpi, heavyEnhance);
+  const capPx = ocrPixelLimit(effectiveDpi, heavyEnhance);
   const maxDimension = Math.max(widthPt, heightPt) * desiredScale;
   const clampedScale = maxDimension > capPx ? capPx / Math.max(widthPt, heightPt) : desiredScale;
 
@@ -181,8 +182,14 @@ export async function renderPdfPageForOcr(
       transform: region ? [1, 0, 0, 1, -x, -y] : undefined,
     }).promise;
 
-    // In heavy recovery mode, apply local contrast stretch so faint/aged ink becomes crisp for stubborn pages
-    if (heavyEnhance) {
+    const isBlank = !region && detectBlankCanvas(ctx, canvas.width, canvas.height);
+
+    if (suppressWatermark) {
+      const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      attenuateWatermark(pixels.data, canvas.width, canvas.height);
+      ctx.putImageData(pixels, 0, 0);
+    } else if (heavyEnhance) {
+      // In heavy recovery mode, apply local contrast stretch so faint/aged ink becomes crisp for stubborn pages
       const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
       const d = imgData.data;
       for (let i = 0; i < d.length; i += 4) {
@@ -195,15 +202,18 @@ export async function renderPdfPageForOcr(
       ctx.putImageData(imgData, 0, 0);
     }
 
-    const isBlank = !region && detectBlankCanvas(ctx, canvas.width, canvas.height);
-    const jpegQuality = heavyEnhance ? 0.94 : targetDpi <= 220 ? 0.84 : 0.89;
+    const jpegQuality = heavyEnhance || suppressWatermark ? 0.94 : targetDpi <= 220 ? 0.84 : 0.89;
     const dataUrl = canvas.toDataURL('image/jpeg', includeFiltered ? 0.94 : jpegQuality);
     let filteredDataUrl: string | undefined;
     if (includeFiltered) {
-      const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      attenuateWatermark(pixels.data);
-      ctx.putImageData(pixels, 0, 0);
-      filteredDataUrl = canvas.toDataURL('image/jpeg', 0.94);
+      if (suppressWatermark) {
+        filteredDataUrl = dataUrl;
+      } else {
+        const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        attenuateWatermark(pixels.data, canvas.width, canvas.height);
+        ctx.putImageData(pixels, 0, 0);
+        filteredDataUrl = canvas.toDataURL('image/jpeg', 0.94);
+      }
     }
 
     const result: RenderedPageBitmap = {

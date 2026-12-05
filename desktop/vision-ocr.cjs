@@ -112,7 +112,7 @@ function createVisionOcr({ executable, settingsFile }) {
     }
   }
 
-  async function recognize(dataUrl, segment, language, verify = false, review = false) {
+  async function recognize(dataUrl, segment, language, verify = false, review = false, watermark = false) {
     if (busy) throw new Error('Já há uma leitura visual em execução.');
     if (typeof dataUrl !== 'string' || dataUrl.length > MAX_IMAGE * 4 / 3 + 32 ||
       !/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/u.test(dataUrl)) {
@@ -129,9 +129,12 @@ function createVisionOcr({ executable, settingsFile }) {
       const crop = segment ? 'Transcribe only what is visible in this crop. ' : '';
       const languageHint = language === 'pt-BR' ? 'The document is mainly in Brazilian Portuguese. ' :
         language === 'en' ? 'The document is mainly in English. ' : '';
+      const watermarkHint = watermark
+        ? 'Text may sit over a watermark, seal, stamp, or textured background illustration; ignore the background pattern and transcribe all foreground characters verbatim. '
+        : '';
       const prompt = verify
         ? 'Can you see letters or digits visibly written on this image? Objects, shapes and illustrations are not letters. Answer YES only if there are actual written characters, otherwise NO.'
-        : crop + languageHint + INPUT_PROMPT + (review ? ' Give a separate item and tight box for each printed line. Do not merge lines into paragraphs.' : '');
+        : crop + languageHint + watermarkHint + INPUT_PROMPT + (review ? ' Give a separate item and tight box for each printed line. Do not merge lines into paragraphs.' : '');
       return await run(config, image, prompt, verify);
     } catch (error) {
       stop();

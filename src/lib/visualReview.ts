@@ -46,13 +46,24 @@ export function locateVisualIssue(blocks: TextBlock[], quote: string): Normalize
   };
 }
 
+function watermarkPairScore(a: NormalizedBox, b: NormalizedBox) {
+  const strict = overlap(a, b);
+  if (strict > 0) return strict + 1;
+  const width = Math.min(a.xmax - a.xmin, b.xmax - b.xmin);
+  if (width <= 0) return 0;
+  const x = (Math.min(a.xmax, b.xmax) - Math.max(a.xmin, b.xmin)) / width;
+  const intersectionY = Math.min(a.ymax, b.ymax) - Math.max(a.ymin, b.ymin);
+  const y = intersectionY / Math.max(1, Math.max(a.ymax - a.ymin, b.ymax - b.ymin));
+  return x >= 0.35 && y >= 0.42 ? x * y : 0;
+}
+
 export function compareWatermarkReadings(original: TextBlock[], filtered: TextBlock[]): VisualCandidate[] {
   const unmatched = new Set(original);
   const candidates: VisualCandidate[] = filtered.map((line) => {
     let best: TextBlock | undefined;
     let score = 0;
     for (const source of unmatched) {
-      const intersection = overlap(line, source);
+      const intersection = watermarkPairScore(line, source);
       if (intersection <= score) continue;
       score = intersection;
       best = source;

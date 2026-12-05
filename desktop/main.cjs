@@ -109,7 +109,8 @@ if (!app.requestSingleInstanceLock()) {
       return result.canceled ? vision.settings() : vision.configure({ folder: result.filePaths[0] });
     }));
     ipcMain.handle('vision:set-cpu', trusted((_event, cpu) => vision.configure({ cpu: cpu === true })));
-    ipcMain.handle('vision:recognize', trusted((_event, image, segment, language, review) => vision.recognize(image, segment === true, language, false, review === true)));
+    ipcMain.handle('vision:recognize', trusted((_event, image, segment, language, review, watermark) =>
+      vision.recognize(image, segment === true, language, false, review === true, watermark === true)));
     ipcMain.handle('vision:verify-text', trusted((_event, image) => vision.recognize(image, false, 'auto', true)));
     ipcMain.handle('vision:analyze', trusted((_event, task, source, translation) => vision.analyze(task, source, translation)));
     ipcMain.handle('vision:stop', trusted(() => vision.stop()));

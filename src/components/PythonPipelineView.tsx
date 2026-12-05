@@ -8,12 +8,13 @@ export const PythonPipelineView: React.FC = () => {
   const [dpi, setDpi] = useState(420);
   const [lang, setLang] = useState<'por+eng' | 'por' | 'eng'>('por+eng');
   const [complexFonts, setComplexFonts] = useState(true);
+  const [removeWatermark, setRemoveWatermark] = useState(false);
   const [mode, setMode] = useState<'searchable_overlay' | 'reconstruct_clean'>('searchable_overlay');
   const [batchSize, setBatchSize] = useState(20);
 
   const cliCommand = `python ocr_pdf_pro.py livro_digitalizado.pdf livro_pesquisavel.pdf --dpi ${dpi} --lang ${lang}${
     complexFonts ? ' --complex-fonts' : ''
-  } --mode ${mode} --batch-size ${batchSize}`;
+  }${removeWatermark ? ' --remove-watermark' : ''} --mode ${mode} --batch-size ${batchSize}`;
 
   const handleCopyScript = async () => {
     await navigator.clipboard.writeText(PYTHON_OCR_SCRIPT);
@@ -135,7 +136,7 @@ export const PythonPipelineView: React.FC = () => {
             </select>
           </label>
 
-          <div className="flex flex-col justify-end">
+          <div className="flex flex-col justify-end gap-2">
             <button
               type="button"
               onClick={() => setComplexFonts((v) => !v)}
@@ -145,8 +146,20 @@ export const PythonPipelineView: React.FC = () => {
                   : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
               }`}
             >
-              <span>Filtro Fontes Complexas</span>
-              <span className="font-mono">{complexFonts ? 'Ativo' : 'Inativo'}</span>
+              <span>Fontes Complexas</span>
+              <span className="font-mono">{complexFonts ? 'Ativo' : 'Off'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setRemoveWatermark((v) => !v)}
+              className={`h-10 px-3 text-xs font-medium rounded-lg border transition-colors text-left flex items-center justify-between ${
+                removeWatermark
+                  ? 'bg-blue-50 border-blue-200 text-blue-800'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <span>Remover Marca d&rsquo;água</span>
+              <span className="font-mono">{removeWatermark ? 'Ativo' : 'Off'}</span>
             </button>
           </div>
         </div>

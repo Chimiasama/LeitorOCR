@@ -69,8 +69,15 @@ interface PageInspectorProps {
   onAddIllustration?: (pageNumber: number, ill: IllustrationRegion) => void;
   onDeleteIllustration?: (pageNumber: number, illId: string) => void;
   onToggleReview?: () => void;
-  onReadVisualRegions?: PageInspectorProps['onOcrCropRegions'];
-  onOcrCropRegions?: (pageNumber: number, selections: OcrSelection[], textOverImage?: boolean) => Promise<{
+  onReadVisualRegions?: (pageNumber: number, selections: OcrSelection[], textOverImage?: boolean) => Promise<{
+    added: number;
+    duplicates: number;
+    failed: { selection: OcrSelection; message: string }[];
+  }>;
+  onReviewPageWithAi?: (pageNumber: number, removeWatermark?: boolean) => Promise<void>;
+  onReprocessBlock?: (pageNumber: number, blockId: string, options: { engine: 'tesseract' | 'vision'; removeWatermark?: boolean }) => Promise<void>;
+  aiAvailable?: boolean;
+  onOcrCropRegions?: (pageNumber: number, selections: OcrSelection[], removeWatermark?: boolean) => Promise<{
     added: number;
     duplicates: number;
     failed: { selection: OcrSelection; message: string }[];
@@ -149,6 +156,9 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   onDeleteIllustration,
   onOcrCropRegions,
   onReadVisualRegions,
+  onReviewPageWithAi,
+  onReprocessBlock,
+  aiAvailable = false,
   onToggleReview,
   onReprocessPage,
   onHeavyReprocessPage,
@@ -215,6 +225,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   };
 
   const [isReadingCrop, setIsReadingCrop] = useState(false);
+  const [isReprocessingBlock, setIsReprocessingBlock] = useState(false);
 
   const normalizedBlocks = page.textBlocks;
   const moveBlock = (index: number, direction: -1 | 1) => {
@@ -382,13 +393,13 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
     setCropNotice(null);
   };
 
-  const handleRunCropOcr = async (withAi = false, textOverImage = false) => {
+  const handleRunCropOcr = async (withAi = false, removeWatermarkOrTextOverImage = false) => {
     const read = withAi ? onReadVisualRegions : onOcrCropRegions;
     if (!selections.length || queueBusy || isReadingCrop || !read) return;
     setCropNotice(null);
     setIsReadingCrop(true);
     try {
-      const { added, duplicates, failed } = await read(page.pageNumber, selections, textOverImage);
+      const { added, duplicates, failed } = await read(page.pageNumber, selections, removeWatermarkOrTextOverImage);
       setSelections(failed.map(({ selection }) => selection));
       if (!failed.length) setPointerTool('inspect');
       const messages = [
@@ -402,6 +413,51 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
     } finally {
       setIsReadingCrop(false);
     }
+  };
+
+  const handleRunSingleBlockOcr = async (blockId: string, engine: 'tesseract' | 'vision', removeWatermark = false) => {
+    if (!onReprocessBlock || queueBusy || isReadingCrop || isReprocessingBlock) return;
+    setCropNotice(null);
+    setIsReprocessingBlock(true);
+    try {
+      await onReprocessBlock(page.pageNumber, blockId, { engine, removeWatermark });
+      setCropNotice({
+        message: engine === 'vision'
+          ? 'Bloco atualizado pela IA visual. Use Ctrl+Z para desfazer se precisar.'
+          : removeWatermark
+            ? 'Bloco relido pelo Tesseract sem marca d\'água.'
+            : 'Bloco relido pelo Tesseract.',
+        error: false,
+      });
+    } catch (error) {
+      setCropNotice({ message: error instanceof Error ? error.message : 'Falha ao reler o bloco.', error: true });
+    } finally {
+      setIsReprocessingBlock(false);
+    }
+  };
+
+  const handleRunPageAiReview = async () => {
+    if (!onReviewPageWithAi || queueBusy || isReadingCrop) return;
+    setCropNotice(null);
+    setIsReadingCrop(true);
+    try {
+      await onReviewPageWithAi(page.pageNumber, false);
+      setCropNotice({
+        message: 'Leitura visual desta página concluída. Abra "Revisão visual · Conferir sugestões" acima para aplicar.',
+        error: false,
+      });
+    } catch (error) {
+      setCropNotice({ message: error instanceof Error ? error.message : 'Falha na leitura visual da página.', error: true });
+    } finally {
+      setIsReadingCrop(false);
+    }
+  };
+
+  const selectColumnPreset = (box: NormalizedBox) => {
+    if (queueBusy || isDrawing || isReadingCrop) return;
+    setViewMode('split');
+    setSelections((previous) => [...previous, { box }]);
+    setCropNotice(null);
   };
 
   const handleMarkAsIllustration = () => {
@@ -769,8 +825,16 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
               clearSelection();
               setShowPageText(true);
               setPointerTool('rect');
-            }} className="min-h-9 rounded-lg border border-slate-200 px-2 text-xs font-medium disabled:opacity-50">
+            }} className="min-h-9 rounded-lg border border-slate-200 px-2 text-xs font-medium disabled:opacity-50 whitespace-nowrap shrink-0">
               Ajustar área do bloco
+            </button>
+          )}
+          {!translation && onReviewPageWithAi && (
+            <button type="button" disabled={queueBusy || isReadingCrop} onClick={() => void handleRunPageAiReview()}
+              title="Executa a IA visual apenas nesta página, sem varrer o livro inteiro"
+              className="min-h-9 rounded-lg border border-blue-300 bg-blue-50 px-2.5 text-xs font-medium text-blue-900 hover:bg-blue-100 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0">
+              <Sparkles className="w-3.5 h-3.5" />
+              IA só nesta página
             </button>
           )}
         </div>
@@ -779,10 +843,26 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
       {/* Touch Action Bar when user selects a region by rectangle or lasso */}
       {viewMode === 'split' && (pointerTool !== 'inspect' || selections.length > 0) && (
         <div className="px-4 py-2.5 bg-blue-50 border-b border-blue-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
-          <p className="text-xs text-blue-900 font-medium">
-            {selections.length ? `${selections.length} ${selections.length === 1 ? 'trecho marcado' : 'trechos marcados'}`
-              : 'Marque cada trecho separadamente com caixa ou laço.'}
-          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-xs text-blue-900 font-medium">
+              {selections.length ? `${selections.length} ${selections.length === 1 ? 'trecho marcado' : 'trechos marcados'}`
+                : 'Desenhe um retângulo/laço ou escolha uma coluna:'}
+            </p>
+            {page.previewImageUrl && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button type="button" disabled={queueBusy || isReadingCrop || isDrawing}
+                  onClick={() => selectColumnPreset({ xmin: 35, xmax: 505, ymin: 40, ymax: 960 })}
+                  className="min-h-8 rounded-md border border-blue-200 bg-white px-2 text-xs font-medium text-blue-900 hover:bg-blue-100 disabled:opacity-50 whitespace-nowrap">
+                  Marcar col. esquerda
+                </button>
+                <button type="button" disabled={queueBusy || isReadingCrop || isDrawing}
+                  onClick={() => selectColumnPreset({ xmin: 495, xmax: 965, ymin: 40, ymax: 960 })}
+                  className="min-h-8 rounded-md border border-blue-200 bg-white px-2 text-xs font-medium text-blue-900 hover:bg-blue-100 disabled:opacity-50 whitespace-nowrap">
+                  Marcar col. direita
+                </button>
+              </div>
+            )}
+          </div>
 
           {selections.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
@@ -792,7 +872,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                   clearSelection();
                   setShowPageText(true);
                   setPointerTool('inspect');
-                }} className="min-h-11 rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium">
+                }} className="min-h-11 rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium whitespace-nowrap">
                   Aplicar área ao bloco
                 </button>
               )}
@@ -805,15 +885,25 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                 {isReadingCrop ? <Loader2 className="w-4 h-4 animate-spin" /> : <ScanText className="w-4 h-4" />}
                 {selections.length === 1 ? 'Ler só este trecho' : `Ler ${selections.length} trechos marcados`}
               </button>}
+              {onOcrCropRegions && <button
+                type="button"
+                disabled={queueBusy || isReadingCrop || isDrawing}
+                onClick={() => void handleRunCropOcr(false, true)}
+                title="Remove marcas d'água cinzas/coloridas e lê a seleção com Tesseract"
+                className="min-h-[44px] px-3 text-xs font-medium text-blue-900 bg-white border border-blue-300 rounded-lg hover:bg-blue-100 disabled:opacity-60 transition-colors inline-flex items-center gap-2 whitespace-nowrap"
+              >
+                <Zap className="w-4 h-4 text-blue-700" />
+                Ler s/ marca d&rsquo;água
+              </button>}
               {onReadVisualRegions && <button type="button" disabled={queueBusy || isReadingCrop || isDrawing}
                 onClick={() => void handleRunCropOcr(true)}
-                className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-blue-300 bg-white px-3 text-xs font-medium text-blue-800 disabled:opacity-50">
+                className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-blue-300 bg-white px-3 text-xs font-medium text-blue-800 disabled:opacity-50 whitespace-nowrap">
                 <Sparkles className="size-4" /> Ler seleção com IA
               </button>}
               {onReadVisualRegions && <button type="button" disabled={queueBusy || isReadingCrop || isDrawing}
                 onClick={() => void handleRunCropOcr(true, true)}
                 title="Comparar a leitura por IA com e sem atenuação do fundo"
-                className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-blue-300 bg-white px-3 text-xs font-medium text-blue-800 disabled:opacity-50">
+                className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-blue-300 bg-white px-3 text-xs font-medium text-blue-800 disabled:opacity-50 whitespace-nowrap">
                 <ImageIcon className="size-4" /> Texto sobre imagem
               </button>}
               {selections.length === 1 && onAddTextBlock && <>
@@ -838,14 +928,14 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
               </>}
               <button type="button" disabled={queueBusy || isReadingCrop || isDrawing}
                 onClick={() => setSelections((previous) => previous.slice(0, -1))}
-                className="min-h-11 px-3 text-xs font-medium text-slate-700">
+                className="min-h-11 px-3 text-xs font-medium text-slate-700 whitespace-nowrap">
                 Remover última marcação
               </button>
               <button
                 type="button"
                 disabled={queueBusy || isReadingCrop || isDrawing}
                 onClick={clearSelection}
-                className="min-h-[44px] px-3 text-xs font-medium text-slate-600 hover:text-slate-900"
+                className="min-h-[44px] px-3 text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
               >
                 Limpar marcações
               </button>
@@ -1464,6 +1554,54 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                       ))}
                     </div>
                   </div>
+
+                  {!translation && onReprocessBlock && page.previewImageUrl && (
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 text-xs">
+                      <span className="text-slate-600 font-medium">Re-ler só este bloco:</span>
+                      <button
+                        type="button"
+                        disabled={queueBusy || isReadingCrop || isReprocessingBlock}
+                        onClick={() => void handleRunSingleBlockOcr(selectedBlock.id, 'tesseract', false)}
+                        className="h-10 px-3 bg-slate-100 hover:bg-slate-200 text-slate-800 font-medium rounded-lg inline-flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {isReprocessingBlock ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ScanText className="w-3.5 h-3.5" />}
+                        Tesseract
+                      </button>
+                      <button
+                        type="button"
+                        disabled={queueBusy || isReadingCrop || isReprocessingBlock}
+                        onClick={() => void handleRunSingleBlockOcr(selectedBlock.id, 'tesseract', true)}
+                        title="Remove marcas d'água antes de reler este bloco com Tesseract"
+                        className="h-10 px-3 bg-blue-50 border border-blue-200 hover:bg-blue-100 text-blue-900 font-medium rounded-lg inline-flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <Zap className="w-3.5 h-3.5 text-blue-700" />
+                        Tesseract s/ marca d&rsquo;água
+                      </button>
+                      {aiAvailable && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={queueBusy || isReadingCrop || isReprocessingBlock}
+                            onClick={() => void handleRunSingleBlockOcr(selectedBlock.id, 'vision', false)}
+                            className="h-10 px-3 bg-blue-700 hover:bg-blue-800 text-white font-medium rounded-lg inline-flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                            Ler este bloco c/ IA
+                          </button>
+                          <button
+                            type="button"
+                            disabled={queueBusy || isReadingCrop || isReprocessingBlock}
+                            onClick={() => void handleRunSingleBlockOcr(selectedBlock.id, 'vision', true)}
+                            title="Lê este bloco com a IA visual removendo marca d'água"
+                            className="h-10 px-3 bg-white border border-blue-300 hover:bg-blue-50 text-blue-900 font-medium rounded-lg inline-flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <ImageIcon className="w-3.5 h-3.5 text-blue-700" />
+                            Bloco IA s/ marca d&rsquo;água
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
 
                   {/* Position & Column Width Nudge Row */}
                   <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100 text-xs">
