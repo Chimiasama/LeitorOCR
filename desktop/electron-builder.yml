@@ -18,7 +18,8 @@ win:
   target:
     - target: nsis
       arch: [x64]
-  signAndEditExecutable: false
+  icon: desktop/leitorocr.ico
+  signAndEditExecutable: true
   artifactName: LeitorOCR-Setup-${arch}.${ext}
 nsis:
   oneClick: false

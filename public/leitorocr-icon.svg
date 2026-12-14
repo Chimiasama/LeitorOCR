@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="LeitorOCR">
+  <defs>
+    <linearGradient id="plate" x2="1" y2="1">
+      <stop stop-color="#126e66"/>
+      <stop offset="1" stop-color="#103047"/>
+    </linearGradient>
+    <linearGradient id="paper" x2="0" y2="1">
+      <stop stop-color="#fff9df"/>
+      <stop offset="1" stop-color="#ccf1de"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="57" fill="url(#plate)"/>
+  <rect x="12" y="12" width="232" height="232" rx="53" fill="none" stroke="#91efcf" stroke-opacity=".29" stroke-width="3"/>
+  <path d="M72 82V68a9 9 0 0 1 9-9h16m62 0h16a9 9 0 0 1 9 9v14m0 92v14a9 9 0 0 1-9 9h-16m-62 0H81a9 9 0 0 1-9-9v-14" fill="none" stroke="#85f0cc" stroke-width="9" stroke-linecap="round"/>
+  <path d="M96 79h45l20 20v67a10 10 0 0 1-10 10H96a8 8 0 0 1-8-8V87a8 8 0 0 1 8-8Z" fill="#072b3a" opacity=".48" transform="translate(4 5)"/>
+  <path d="M96 79h45l20 20v67a10 10 0 0 1-10 10H96a8 8 0 0 1-8-8V87a8 8 0 0 1 8-8Z" fill="url(#paper)"/>
+  <path d="M141 79v16a4 4 0 0 0 4 4h16" fill="#9dddc8"/>
+  <path d="M104 105h22m-22 14h41m-41 24h41m-41 15h27" fill="none" stroke="#337970" stroke-width="6" stroke-linecap="round"/>
+  <path d="M62 130h132" stroke="#154c50" stroke-width="12" stroke-linecap="round" opacity=".24"/>
+  <path d="M62 127h132" stroke="#80ffcb" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="194" cy="127" r="6" fill="#dbffe8"/>
+</svg>

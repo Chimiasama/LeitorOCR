@@ -48,6 +48,7 @@ async function serveAsset(request) {
 async function openWindow() {
   const window = new BrowserWindow({
     title: 'LeitorOCR',
+    icon: path.join(assets, 'leitorocr-icon.png'),
     width: 1420,
     height: 920,
     minWidth: 760,
