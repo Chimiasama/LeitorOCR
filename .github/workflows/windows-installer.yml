@@ -25,36 +25,96 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      - run: bun install --frozen-lockfile
-      - run: npm.cmd run lint
-      - run: npm.cmd test
-      - run: npm.cmd run desktop:win
-      - name: Testar instalação silenciosa
+      - name: Install dependencies
+        id: dependencies
         shell: pwsh
         run: |
-          $installer = (Resolve-Path 'installers/LeitorOCR-Setup-x64.exe').Path
-          $destination = Join-Path $env:RUNNER_TEMP 'LeitorOCR-install-test'
-          # NSIS requires an unquoted /D argument at the end of the command line.
-          $process = Start-Process -FilePath $installer -ArgumentList "/S /D=$destination" -Wait -PassThru
-          if ($process.ExitCode -ne 0) {
-            throw "O instalador retornou o código $($process.ExitCode)."
-          }
-          $expectedFiles = @(
-            'app/LeitorOCR.exe',
-            'app/resources/app.asar',
-            'app/resources/vision-engine/llama-cli.exe',
-            'app/resources/vision-engine/llama-mtmd-cli.exe',
-            'app/resources/vision-engine/ggml-vulkan.dll',
-            'Desinstalar LeitorOCR.exe'
-          )
-          foreach ($file in $expectedFiles) {
-            if (-not (Test-Path -LiteralPath (Join-Path $destination $file) -PathType Leaf)) {
-              throw "Arquivo ausente após a instalação: $file"
+          bun install --frozen-lockfile 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\dependencies.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run lint
+        id: lint
+        shell: pwsh
+        run: |
+          npm.cmd run lint 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\lint.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run unit tests
+        id: unit_tests
+        shell: pwsh
+        run: |
+          npm.cmd test 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\unit-tests.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Windows installer
+        id: installer_build
+        shell: pwsh
+        run: |
+          npm.cmd run desktop:win 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\installer-build.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Testar instalação silenciosa
+        id: installer_test
+        shell: pwsh
+        run: |
+          Start-Transcript -Path "$env:RUNNER_TEMP\installer-test.log"
+          try {
+            $installer = (Resolve-Path 'installers/LeitorOCR-Setup-x64.exe').Path
+            $destination = Join-Path $env:RUNNER_TEMP 'LeitorOCR-install-test'
+            # NSIS requires an unquoted /D argument at the end of the command line.
+            $process = Start-Process -FilePath $installer -ArgumentList "/S /D=$destination" -Wait -PassThru
+            if ($process.ExitCode -ne 0) {
+              throw "O instalador retornou o código $($process.ExitCode)."
             }
+            $expectedFiles = @(
+              'app/LeitorOCR.exe',
+              'app/resources/app.asar',
+              'app/resources/vision-engine/llama-cli.exe',
+              'app/resources/vision-engine/llama-mtmd-cli.exe',
+              'app/resources/vision-engine/ggml-vulkan.dll',
+              'Desinstalar LeitorOCR.exe'
+            )
+            foreach ($file in $expectedFiles) {
+              if (-not (Test-Path -LiteralPath (Join-Path $destination $file) -PathType Leaf)) {
+                throw "Arquivo ausente após a instalação: $file"
+              }
+            }
+          } finally {
+            Stop-Transcript
           }
       - uses: actions/upload-artifact@v7
+        id: installer_artifact
         with:
           name: LeitorOCR-Windows-x64
           path: installers/LeitorOCR-Setup-x64.exe
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 3
+      - name: Summarize Windows installer results
+        if: always()
+        env:
+          DEPENDENCIES_OUTCOME: ${{ steps.dependencies.outcome }}
+          LINT_OUTCOME: ${{ steps.lint.outcome }}
+          UNIT_TESTS_OUTCOME: ${{ steps.unit_tests.outcome }}
+          INSTALLER_BUILD_OUTCOME: ${{ steps.installer_build.outcome }}
+          INSTALLER_TEST_OUTCOME: ${{ steps.installer_test.outcome }}
+          ARTIFACT_OUTCOME: ${{ steps.installer_artifact.outcome }}
+        shell: pwsh
+        run: |
+          $tasks = @(
+            @('Install dependencies', $env:DEPENDENCIES_OUTCOME, "$env:RUNNER_TEMP\dependencies.log"),
+            @('Lint', $env:LINT_OUTCOME, "$env:RUNNER_TEMP\lint.log"),
+            @('Unit tests', $env:UNIT_TESTS_OUTCOME, "$env:RUNNER_TEMP\unit-tests.log"),
+            @('Build installer', $env:INSTALLER_BUILD_OUTCOME, "$env:RUNNER_TEMP\installer-build.log"),
+            @('Test installation', $env:INSTALLER_TEST_OUTCOME, "$env:RUNNER_TEMP\installer-test.log"),
+            @('Upload installer artifact', $env:ARTIFACT_OUTCOME, '')
+          )
+          "## Windows installer checks`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          foreach ($task in $tasks) {
+            $line = '- **{0}:** `{1}`' -f $task[0], $task[1]
+            $line | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            if ($task[1] -eq 'failure') {
+              if ($task[2] -and (Test-Path -LiteralPath $task[2])) {
+                '  ```text' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+                Get-Content -LiteralPath $task[2] -Tail 60 | ForEach-Object { "  $_" } | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+                '  ```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+              } else {
+                "  - Detailed log was not generated." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+              }
+            }
+          }
