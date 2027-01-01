@@ -25,20 +25,78 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      - run: bun install --frozen-lockfile
-      - run: npm run lint
-      - run: npm test
-      - run: npm run build
-      - run: sudo apt-get update && sudo apt-get install -y poppler-utils
-      - run: npx playwright install --with-deps chromium
-      - run: npx playwright test
-      - run: python3 -m py_compile python/ocr_pdf_pro.py
+      - name: Install dependencies
+        id: dependencies
+        run: |
+          set -o pipefail
+          bun install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/dependencies.log"
+      - name: Run lint
+        id: lint
+        run: |
+          set -o pipefail
+          npm run lint 2>&1 | tee "$RUNNER_TEMP/lint.log"
+      - name: Run unit tests
+        id: unit_tests
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee "$RUNNER_TEMP/unit-tests.log"
+      - name: Build web app
+        id: web_build
+        run: |
+          set -o pipefail
+          npm run build 2>&1 | tee "$RUNNER_TEMP/web-build.log"
+      - name: Install PDF utilities
+        id: pdf_utils
+        run: |
+          set -o pipefail
+          { sudo apt-get update && sudo apt-get install -y poppler-utils; } 2>&1 | tee "$RUNNER_TEMP/pdf-utils.log"
+      - name: Install Playwright Chromium
+        id: playwright_install
+        run: |
+          set -o pipefail
+          npx playwright install --with-deps chromium 2>&1 | tee "$RUNNER_TEMP/playwright-install.log"
+      - name: Run browser tests
+        id: browser_tests
+        run: |
+          set -o pipefail
+          npx playwright test 2>&1 | tee "$RUNNER_TEMP/browser-tests.log"
+      - name: Check Python syntax
+        id: python_syntax
+        run: |
+          set -o pipefail
+          python3 -m py_compile python/ocr_pdf_pro.py 2>&1 | tee "$RUNNER_TEMP/python-syntax.log"
       - uses: actions/upload-artifact@v7
+        id: browser_artifact
         if: failure()
         with:
           name: browser-test-results
           path: test-results/
           if-no-files-found: ignore
+          retention-days: 3
+      - name: Summarize quality results
+        if: always()
+        env:
+          DEPENDENCIES_OUTCOME: ${{ steps.dependencies.outcome }}
+          LINT_OUTCOME: ${{ steps.lint.outcome }}
+          UNIT_TESTS_OUTCOME: ${{ steps.unit_tests.outcome }}
+          WEB_BUILD_OUTCOME: ${{ steps.web_build.outcome }}
+          PDF_UTILS_OUTCOME: ${{ steps.pdf_utils.outcome }}
+          PLAYWRIGHT_OUTCOME: ${{ steps.playwright_install.outcome }}
+          BROWSER_TESTS_OUTCOME: ${{ steps.browser_tests.outcome }}
+          PYTHON_SYNTAX_OUTCOME: ${{ steps.python_syntax.outcome }}
+          BROWSER_ARTIFACT_OUTCOME: ${{ steps.browser_artifact.outcome }}
+        run: |
+          python3 .github/scripts/summarize-workflow-failures.py "Quality checks" \
+            --task "Install dependencies" "$DEPENDENCIES_OUTCOME" "$RUNNER_TEMP/dependencies.log" \
+            --task "Lint" "$LINT_OUTCOME" "$RUNNER_TEMP/lint.log" \
+            --task "Unit tests" "$UNIT_TESTS_OUTCOME" "$RUNNER_TEMP/unit-tests.log" \
+            --task "Build web app" "$WEB_BUILD_OUTCOME" "$RUNNER_TEMP/web-build.log" \
+            --task "Install PDF utilities" "$PDF_UTILS_OUTCOME" "$RUNNER_TEMP/pdf-utils.log" \
+            --task "Install Playwright Chromium" "$PLAYWRIGHT_OUTCOME" "$RUNNER_TEMP/playwright-install.log" \
+            --task "Browser tests" "$BROWSER_TESTS_OUTCOME" "$RUNNER_TEMP/browser-tests.log" \
+            --task "Python syntax" "$PYTHON_SYNTAX_OUTCOME" "$RUNNER_TEMP/python-syntax.log" \
+            --task "Upload browser test results" "$BROWSER_ARTIFACT_OUTCOME" "" \
+            >> "$GITHUB_STEP_SUMMARY"
 
   apk:
     name: APK de teste
@@ -59,8 +117,11 @@ jobs:
           java-version: 21
       - uses: gradle/actions/setup-gradle@v5
       - name: Instalar Android SDK 37
+        id: android_sdk
         shell: bash
         run: |
+          set -o pipefail
+          {
           sdk_dir="$RUNNER_TEMP/leitorocr-android-sdk"
           archive="$RUNNER_TEMP/android-command-line-tools.zip"
           curl -fsSL --retry 3 https://dl.google.com/android/repository/commandlinetools-linux-14742923_latest.zip -o "$archive"
@@ -72,19 +133,63 @@ jobs:
           (set +o pipefail; yes | "$sdkmanager" --sdk_root="$sdk_dir" --licenses)
           "$sdkmanager" --sdk_root="$sdk_dir" 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0' 'platform-tools'
           printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$sdk_dir" "$sdk_dir" >> "$GITHUB_ENV"
-      - run: bun install --frozen-lockfile
-      - run: npm run build
-      - run: npx cap sync android
-      - run: ./gradlew --no-daemon :app:lintDebug :app:assembleDebug
+          } 2>&1 | tee "$RUNNER_TEMP/android-sdk.log"
+      - name: Install dependencies
+        id: dependencies
+        run: |
+          set -o pipefail
+          bun install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/apk-dependencies.log"
+      - name: Build web app
+        id: web_build
+        run: |
+          set -o pipefail
+          npm run build 2>&1 | tee "$RUNNER_TEMP/apk-web-build.log"
+      - name: Sync Capacitor
+        id: capacitor_sync
+        run: |
+          set -o pipefail
+          npx cap sync android 2>&1 | tee "$RUNNER_TEMP/capacitor-sync.log"
+      - name: Build and lint Android app
+        id: android_build
+        run: |
+          set -o pipefail
+          ./gradlew --no-daemon :app:lintDebug :app:assembleDebug 2>&1 | tee "$RUNNER_TEMP/android-build.log"
         working-directory: android
-      - run: |
+      - name: Verify APK contents
+        id: apk_verify
+        run: |
+          set -o pipefail
+          {
           "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify android/app/build/outputs/apk/debug/app-debug.apk
           unzip -Z1 android/app/build/outputs/apk/debug/app-debug.apk | grep -Fx lib/arm64-v8a/libtesseract.so
           for lang in por eng; do
             unzip -p android/app/build/outputs/apk/debug/app-debug.apk "assets/public/ocr/$lang.traineddata" | cmp "dist/ocr/$lang.traineddata" -
           done
+          } 2>&1 | tee "$RUNNER_TEMP/apk-verify.log"
       - uses: actions/upload-artifact@v7
+        id: apk_artifact
         with:
           name: LeitorOCR-Android-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          retention-days: 3
+      - name: Summarize APK results
+        if: always()
+        env:
+          ANDROID_SDK_OUTCOME: ${{ steps.android_sdk.outcome }}
+          DEPENDENCIES_OUTCOME: ${{ steps.dependencies.outcome }}
+          WEB_BUILD_OUTCOME: ${{ steps.web_build.outcome }}
+          CAPACITOR_SYNC_OUTCOME: ${{ steps.capacitor_sync.outcome }}
+          ANDROID_BUILD_OUTCOME: ${{ steps.android_build.outcome }}
+          APK_VERIFY_OUTCOME: ${{ steps.apk_verify.outcome }}
+          APK_ARTIFACT_OUTCOME: ${{ steps.apk_artifact.outcome }}
+        run: |
+          python3 .github/scripts/summarize-workflow-failures.py "Android APK checks" \
+            --task "Install Android SDK" "$ANDROID_SDK_OUTCOME" "$RUNNER_TEMP/android-sdk.log" \
+            --task "Install dependencies" "$DEPENDENCIES_OUTCOME" "$RUNNER_TEMP/apk-dependencies.log" \
+            --task "Build web app" "$WEB_BUILD_OUTCOME" "$RUNNER_TEMP/apk-web-build.log" \
+            --task "Sync Capacitor" "$CAPACITOR_SYNC_OUTCOME" "$RUNNER_TEMP/capacitor-sync.log" \
+            --task "Build and lint Android app" "$ANDROID_BUILD_OUTCOME" "$RUNNER_TEMP/android-build.log" \
+            --task "Verify APK contents" "$APK_VERIFY_OUTCOME" "$RUNNER_TEMP/apk-verify.log" \
+            --task "Upload APK artifact" "$APK_ARTIFACT_OUTCOME" "" \
+            >> "$GITHUB_STEP_SUMMARY"
