@@ -9,7 +9,7 @@ interface Props {
   onForget: (id: string) => Promise<void>;
 }
 
-type Entry = SavedBook & { read: number; errors: number; images: number };
+type Entry = SavedBook & { read: number; errors: number; images: number; excluded: number };
 
 export function SavedBooks({ busy, revision, onOpen, onDownload, onForget }: Props) {
   const importInput = useRef<HTMLInputElement>(null);
@@ -24,9 +24,14 @@ export function SavedBooks({ busy, revision, onOpen, onDownload, onForget }: Pro
     let active = true;
     void getBooks().then((books) => Promise.all(books.map(async (book) => {
       const pages = [...(await readProgress(book.id)).values()];
-      return { ...book, read: pages.filter((page) => page.status === 'done').length,
-        errors: pages.filter((page) => page.status === 'error').length,
-        images: pages.filter((page) => page.status === 'image').length };
+      const active = pages.filter((page) => !page.excluded);
+      return {
+        ...book,
+        read: active.filter((page) => page.status === 'done').length,
+        errors: active.filter((page) => page.status === 'error').length,
+        images: active.filter((page) => page.status === 'image').length,
+        excluded: pages.length - active.length,
+      };
     }))).then((books) => {
       if (active) setEntries(books.sort((a, b) => a.fileName.localeCompare(b.fileName)));
     }).catch(() => { if (active) setError('Não foi possível carregar os livros salvos.'); })
@@ -104,7 +109,8 @@ export function SavedBooks({ busy, revision, onOpen, onDownload, onForget }: Pro
         <article key={book.id} className="space-y-3 rounded-lg border border-slate-200 bg-white p-4">
           <h2 className="break-words text-sm font-semibold">{book.fileName}</h2>
           <p className="text-xs text-slate-600">
-            {book.read} de {book.totalPages} páginas com OCR · {book.images} imagens · {book.errors} erros · {book.totalPages - book.read - book.images - book.errors} pendentes
+            {book.read} de {book.totalPages} páginas com OCR · {book.images} imagens · {book.errors} erros · {Math.max(0, book.totalPages - book.read - book.images - book.errors - book.excluded)} pendentes
+            {book.excluded > 0 && ` · ${book.excluded} ${book.excluded === 1 ? 'excluída' : 'excluídas'}`}
             {book.reviewed && ' · Revisão concluída'}
           </p>
           <div className="flex flex-wrap gap-2 text-xs">

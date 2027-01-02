@@ -14,9 +14,16 @@ export async function addSearchableLayer(
   pdf.registerFontkit(fontkit);
   const font = await pdf.embedFont(await (await fetch(garamond)).arrayBuffer(), { subset: true });
   const outputPages = pdf.getPages();
+  const pageMap = new Map(pages.map((page) => [page.pageNumber, page]));
+  const includedCount = outputPages.filter((_, index) => !pageMap.get(index + 1)?.excluded).length;
+  if (outputPages.length > 0 && includedCount === 0) {
+    throw new Error('Todas as páginas foram excluídas. Restaure ao menos uma para exportar.');
+  }
+  let processed = 0;
   for (const [index, output] of outputPages.entries()) {
-    onProgress(index + 1, outputPages.length);
-    const data = pages[index];
+    const data = pageMap.get(index + 1);
+    if (data?.excluded) continue;
+    onProgress(++processed, includedCount);
     if (!data || (data.status !== 'done' && !(data.status === 'image' && data.imageTextLayer)) || !data.textBlocks.length) continue;
     const page = await pdfProxy.getPage(index + 1);
     const viewport = page.getViewport({ scale: 1 });
@@ -25,6 +32,9 @@ export async function addSearchableLayer(
       y * viewport.height / 1000,
     );
     drawSearchablePage(output, font, data.textBlocks, point);
+  }
+  for (let i = outputPages.length - 1; i >= 0; i--) {
+    if (pageMap.get(i + 1)?.excluded) pdf.removePage(i);
   }
   return pdf.save({ useObjectStreams: true });
 }

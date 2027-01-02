@@ -165,6 +165,7 @@ export async function restoreBookBackup(file: File) {
         !Number.isFinite(page.widthPt) || !Number.isFinite(page.heightPt) ||
         !Array.isArray(page.textBlocks) || !Array.isArray(page.illustrations) ||
         (page.aiTriageHash !== undefined && !/^[0-9a-f]{64}$/u.test(page.aiTriageHash)) ||
+        (page.excluded !== undefined && typeof page.excluded !== 'boolean') ||
         (page.visualReview !== undefined && (!page.visualReview ||
           !['marked', 'ready', 'error'].includes(page.visualReview.state) ||
           (page.visualReview.reason !== undefined && typeof page.visualReview.reason !== 'string') ||

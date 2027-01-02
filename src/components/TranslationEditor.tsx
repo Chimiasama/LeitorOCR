@@ -202,16 +202,16 @@ export function TranslationEditor({
     sources[id] === suggestion.original && blocks.some((block) => block.id === id && block.text === suggestion.previousText));
 
   const countPending = (source: PageOcrResult) => {
-    if (source.status !== 'done') return 0;
+    if (source.excluded || source.status !== 'done') return 0;
     const saved = edition?.get(source.pageNumber);
     const translated = new Map(translationBlocks(source.textBlocks, saved).map(({ id, text }) => [id, text]));
     return source.textBlocks.filter(({ id, text }) => text.trim() && translated.has(id) && !translated.get(id)?.trim()).length;
   };
   const pendingHere = countPending(page);
   const pendingBook = pages.reduce((total, source) => total + countPending(source), 0);
-  const hasTranslation = edition && pages.some((source) => source.status === 'done' &&
+  const hasTranslation = edition && pages.some((source) => !source.excluded && source.status === 'done' &&
     source.textBlocks.some(({ id }) => edition.get(source.pageNumber)?.blocks.some((entry) => entry.id === id && entry.text.trim())));
-  const readyPages = pages.filter((source) => source.status === 'done' && source.textBlocks.some(({ text }) => text.trim()) &&
+  const readyPages = pages.filter((source) => !source.excluded && source.status === 'done' && source.textBlocks.some(({ text }) => text.trim()) &&
     !countPending(source));
   const hasPdf = readyPages.length > 0;
 
@@ -221,10 +221,10 @@ export function TranslationEditor({
     try {
       if (kind === 'pdf') {
         const complete = new Set(readyPages.map(({ pageNumber }) => pageNumber));
-        await onDownloadPdf(pages.filter((source) => source.status === 'image' || complete.has(source.pageNumber))
+        await onDownloadPdf(pages.filter((source) => !source.excluded && (source.status === 'image' || complete.has(source.pageNumber)))
           .map((source) => ({ ...source, textBlocks: blocksFor(source).filter(({ text }) => text.trim()) })));
       } else {
-        await onDownloadText(pages.map((source) => {
+        await onDownloadText(pages.filter((source) => !source.excluded).map((source) => {
           const texts = source.status === 'image' ? ['[Página com imagem]']
             : source.status !== 'done' ? ['[OCR pendente ou com falha]']
             : blocksFor(source).map(({ text }) => text.trim() || '[Tradução pendente]');

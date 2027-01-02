@@ -83,6 +83,7 @@ export interface PageOcrResult {
   imageTextLayer?: boolean;
   visualReview?: VisualReview;
   aiTriageHash?: string;
+  excluded?: boolean;
 }
 
 export interface PdfDocumentMeta {

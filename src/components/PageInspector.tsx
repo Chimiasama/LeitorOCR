@@ -22,6 +22,7 @@ import {
   MousePointer,
   Plus,
   RefreshCw,
+  RotateCcw,
   ScanText,
   Square,
   Sparkles,
@@ -84,6 +85,7 @@ interface PageInspectorProps {
   onOcrCropRegions?: (pageNumber: number, selections: OcrSelection[], removeWatermark?: boolean) => Promise<CropReadResult>;
   onReprocessPage?: (pageNumber: number) => void;
   onHeavyReprocessPage?: (pageNumber: number) => void;
+  onToggleExcludePage?: (pageNumber: number) => void;
 }
 
 type PointerTool = 'inspect' | 'rect' | 'lasso';
@@ -163,6 +165,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
   onToggleReview,
   onReprocessPage,
   onHeavyReprocessPage,
+  onToggleExcludePage,
 }) => {
   const [showOverlayBoxes, setShowOverlayBoxes] = useState(true);
   const [showPageText, setShowPageText] = useState(false);
@@ -654,7 +657,8 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
               <p className="text-sm font-semibold text-slate-900">Página {page.pageNumber}</p>
               {errorsOnly && <p className="text-xs text-blue-700">Só erros</p>}
               <p className="max-w-32 truncate text-[10px] leading-tight text-slate-600">
-                {page.status === 'done' ? `${page.textBlocks.length} blocos${translation || page.ocrEngine === 'vision' || avgConfidence === null ? '' : ` · ${avgConfidence}% de confiança`}`
+                {page.excluded ? 'Excluída do PDF'
+                  : page.status === 'done' ? `${page.textBlocks.length} blocos${translation || page.ocrEngine === 'vision' || avgConfidence === null ? '' : ` · ${avgConfidence}% de confiança`}`
                   : page.status === 'processing' ? 'Reconhecendo texto…'
                   : page.status === 'error' ? 'Falha na leitura' : page.status === 'image' ? 'Página com imagem' : 'Aguardando OCR'}
               </p>
@@ -703,6 +707,17 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                 className="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-blue-700 px-3 text-xs font-medium text-white disabled:opacity-50">
                 <Zap className="h-3.5 w-3.5" />
               </button>
+              {onToggleExcludePage && <button type="button" disabled={queueBusy} onClick={() => onToggleExcludePage(page.pageNumber)}
+                aria-pressed={!!page.excluded}
+                aria-label={page.excluded ? 'Restaurar página' : 'Excluir página'}
+                title={page.excluded ? 'Restaurar página no PDF' : 'Excluir página do PDF'}
+                className={`inline-flex min-h-9 items-center gap-1 rounded-lg border px-2 text-xs font-medium disabled:opacity-50 ${
+                  page.excluded
+                    ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                    : 'border-slate-200 text-slate-600 hover:border-red-200 hover:bg-red-50 hover:text-red-700'
+                }`}>
+                {page.excluded ? <RotateCcw className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
+              </button>}
           </>}
           {onUndo && <button type="button" onClick={undo} disabled={!undoCount || shortcutsBlocked}
             aria-label="Desfazer edição" aria-keyshortcuts="Control+Z" title="Desfazer edição (Ctrl+Z)"
@@ -725,6 +740,21 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
         {translation?.toolbar}
       </div>
       {cropNotice && <p role={cropNotice.error ? 'alert' : 'status'} className="px-4 py-2 text-xs">{cropNotice.message}</p>}
+      {page.excluded && (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-xs text-amber-900">
+          <span>Página excluída — não entrará no PDF nem no texto exportado.</span>
+          {onToggleExcludePage && (
+            <button
+              type="button"
+              disabled={queueBusy}
+              onClick={() => onToggleExcludePage(page.pageNumber)}
+              className="inline-flex min-h-8 items-center gap-1 rounded border border-amber-300 bg-white px-2.5 font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+            >
+              <RotateCcw className="h-3 w-3" /> Restaurar página
+            </button>
+          )}
+        </div>
+      )}
       <div className="shrink-0 border-b border-slate-200 bg-white px-3 py-1.5">
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           {(!translation || pointerTool !== 'inspect') && viewMode === 'split' && page.previewImageUrl && (
@@ -1189,7 +1219,7 @@ export const PageInspector: React.FC<PageInspectorProps> = ({
                     src={page.previewImageUrl}
                     alt={`Página digitalizada ${page.pageNumber}`}
                     draggable={false}
-                    className="w-full h-full object-contain block pointer-events-none"
+                    className={`w-full h-full object-contain block pointer-events-none transition-opacity ${page.excluded ? 'opacity-40 grayscale' : ''}`}
                     referrerPolicy="no-referrer"
                   />
                 ) : (

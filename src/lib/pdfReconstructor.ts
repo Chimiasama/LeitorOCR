@@ -321,7 +321,7 @@ export async function buildFaithfulPdf({
   const fallbackFont = await getEmbeddedFont('eb-garamond', 'normal', 'normal');
 
   const exportPages = pages
-    .filter((p) => mode === 'searchable-overlay' || p.status === 'done' || p.status === 'error' || p.status === 'image')
+    .filter((p) => !p.excluded && (mode === 'searchable-overlay' || p.status === 'done' || p.status === 'error' || p.status === 'image'))
     .sort((a, b) => a.pageNumber - b.pageNumber);
 
   if (exportPages.length === 0) {
